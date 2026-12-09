@@ -1,8 +1,16 @@
 import json
+import re
 
 from app.llm import parse_json_reply
 from app.ranker import read_snapshot_lines
 from app.rules import SECRET_RULE_IDS, mask_secrets, split_lines
+
+_CLOSING_TAG_RE = re.compile(r"</file_content", re.IGNORECASE)
+
+
+def neutralize_tags(text: str) -> str:
+    """Prevent repo content from closing the <file_content> data fence."""
+    return _CLOSING_TAG_RE.sub(r"<\\/file_content", text)
 
 MAX_LIST_FILES = 100
 MAX_OBSERVATION_CHARS = 6000
@@ -39,7 +47,7 @@ def read_file(
     snapshot: dict[str, str], path: str, start: int = 1, end: int | None = None
 ) -> str:
     text = read_snapshot_lines(snapshot, path, start=start, end=end)
-    return text[:MAX_OBSERVATION_CHARS]
+    return neutralize_tags(mask_secrets(text))[:MAX_OBSERVATION_CHARS]
 
 
 def search_code(snapshot: dict[str, str], text: str) -> list[str]:
@@ -52,7 +60,7 @@ def search_code(snapshot: dict[str, str], text: str) -> list[str]:
         lines = split_lines(snapshot[path])
         for idx, line in enumerate(lines, start=1):
             if needle in line.lower():
-                masked = mask_secrets(line).strip()[:200]
+                masked = neutralize_tags(mask_secrets(line)).strip()[:200]
                 results.append(f"{path}:{idx}: {masked}")
                 if len(results) >= MAX_SEARCH_RESULTS:
                     return results
@@ -77,6 +85,8 @@ def _build_seed_message(
         rid = str(h.get("rule_id", ""))
         is_secret = rid in SECRET_RULE_IDS
         if focus == "secrets" and not is_secret:
+            continue
+        if focus == "security" and is_secret:
             continue
         if h.get("in_comment") and not is_secret:
             continue
@@ -123,7 +133,7 @@ def _build_seed_message(
             start = max(1, line_no - 5)
             end = line_no + 5
             ctx = read_snapshot_lines(snapshot, path, start=start, end=end)
-            masked_ctx = mask_secrets(ctx)
+            masked_ctx = neutralize_tags(mask_secrets(ctx))
             comment_tag = " (in a comment)" if rep.get("in_comment") else ""
             also = ""
             if len(items) > 1:
@@ -203,49 +213,54 @@ def run_agent(
                 stats_out["tool_calls"] = tool_calls
             return findings
 
-        if action == "list_files":
-            bad_replies = 0
-            tool_calls += 1
-            paths = list_files(snapshot)
-            _emit(
-                on_event,
-                {"type": "tool", "name": "list_files", "detail": f"{len(paths)} files", "tool_calls": tool_calls},
-            )
-            obs = '<file_content path="list_files">\n' + "\n".join(paths) + "\n</file_content>"
-        elif action == "read_file":
-            bad_replies = 0
-            tool_calls += 1
-            path = str(cmd.get("path", ""))
-            start = int(cmd.get("start") or 1)
-            end = cmd.get("end")
-            end_int = int(end) if end is not None else None
-            _emit(
-                on_event,
-                {
-                    "type": "tool",
-                    "name": "read_file",
-                    "detail": f"{path}:{start}-{end_int or ''}",
-                    "tool_calls": tool_calls,
-                },
-            )
-            body = read_file(snapshot, path, start=start, end=end_int)
-            obs = f'<file_content path="{path}">\n{body}\n</file_content>'
-        elif action == "search_code":
-            bad_replies = 0
-            tool_calls += 1
-            query = str(cmd.get("text", ""))
-            matches = search_code(snapshot, query)
-            _emit(
-                on_event,
-                {
-                    "type": "tool",
-                    "name": "search_code",
-                    "detail": f"{query} ({len(matches)} hits)",
-                    "tool_calls": tool_calls,
-                },
-            )
-            obs_body = "\n".join(matches) if matches else "No matches found."
-            obs = f'<file_content path="search_code">\n{obs_body[:MAX_OBSERVATION_CHARS]}\n</file_content>'
+        if action in ("list_files", "read_file", "search_code"):
+            try:
+                if action == "list_files":
+                    paths = [neutralize_tags(p) for p in list_files(snapshot)]
+                    tool_calls += 1
+                    _emit(
+                        on_event,
+                        {"type": "tool", "name": "list_files", "detail": f"{len(paths)} files", "tool_calls": tool_calls},
+                    )
+                    obs = '<file_content path="list_files">\n' + "\n".join(paths) + "\n</file_content>"
+                elif action == "read_file":
+                    path = str(cmd.get("path", ""))
+                    start = int(cmd.get("start") or 1)
+                    end = cmd.get("end")
+                    end_int = int(end) if end is not None else None
+                    tool_calls += 1
+                    _emit(
+                        on_event,
+                        {
+                            "type": "tool",
+                            "name": "read_file",
+                            "detail": f"{path}:{start}-{end_int or ''}",
+                            "tool_calls": tool_calls,
+                        },
+                    )
+                    body = read_file(snapshot, path, start=start, end=end_int)
+                    obs = f'<file_content path="{path}">\n{body}\n</file_content>'
+                else:
+                    query = str(cmd.get("text", ""))
+                    matches = search_code(snapshot, query)
+                    tool_calls += 1
+                    _emit(
+                        on_event,
+                        {
+                            "type": "tool",
+                            "name": "search_code",
+                            "detail": f"{query} ({len(matches)} hits)",
+                            "tool_calls": tool_calls,
+                        },
+                    )
+                    obs_body = "\n".join(matches) if matches else "No matches found."
+                    obs = f'<file_content path="search_code">\n{obs_body[:MAX_OBSERVATION_CHARS]}\n</file_content>'
+                bad_replies = 0
+            except (ValueError, TypeError):
+                bad_replies += 1
+                if bad_replies >= 2:
+                    break
+                obs = json.dumps({"error": "invalid arguments"})
         else:
             bad_replies += 1
             if bad_replies >= 2:
