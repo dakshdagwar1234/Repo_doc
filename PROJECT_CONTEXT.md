@@ -43,10 +43,9 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 4b complete: live Groq LLM path (`openai/gpt-oss-120b`, fallback `openai/gpt-oss-20b`), reasoning-model token floor + `reasoning_effort`, full provider fallback chain, per-link safe error reporting, and cleaner `rules_only` output + `debug` parse trace are implemented and verified.
-- 70 offline pytest tests pass in `3.57s`.
-- Live `scripts/llm_smoke.py` returned `ok` (`2 chars`) from `groq` (`openai/gpt-oss-120b`, `/openai/v1/chat/completions`).
-- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` completed in `mode: full` (`8` LLM calls, `25.11s`) with `6` verified findings (`allocations-dao.js:78`, `contributions.js:32,33,34`, `artifacts/cert/server.key:1`, `artifacts/db-reset.js:19`).
+- Step 4c complete: agent seed grouping by `(file, rule_id)` with per-rule cap (`3`) and `(in a comment)` labeling, verifier comment/seed warnings, and `agent_tool_calls` + `dropped_findings` reporting are implemented and verified.
+- 75 offline pytest tests pass in `3.50s`.
+- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` completed in `mode: full` (`9` LLM calls, `0` agent tool calls, `29.11s`) with `8` verified findings (including `app/routes/index.js:72` open redirect, while `artifacts/db-reset.js:19` was no longer reported; `config/env/all.js:8` and `config/env/development.js:6` were dropped by `check_finding` with `evidence mismatch` because the agent copied masked `****(N chars)` evidence).
 
 ## Decisions Made
 - Use plain functions with `httpx` in `backend/app/github.py` rather than heavy GitHub SDKs or unnecessary classes, keeping the code simple and readable.
@@ -66,8 +65,39 @@ repo_doc/
 - Set `allow_credentials=False` on CORS and never return raw internal exception text in HTTP `500` responses.
 - Require explicit `GROQ_MODEL` (`openai/gpt-oss-120b` in `.env.example`, fallback `openai/gpt-oss-20b`) and `GEMINI_MODEL` env vars via `load_dotenv(override=True)` instead of hardcoded defaults, skipping Gemini fallback if `GEMINI_MODEL` or `GEMINI_API_KEY` is unset.
 - For Groq `gpt-oss` reasoning models, send `"reasoning_effort": "low"` (retrying once without it on HTTP `400`) and enforce a `800`-token floor (`max_tokens=1500` in agent, `800` in verifier), ignoring any `"reasoning"` field and treating empty replies as failed links.
-- Keep `agent.py` tools strictly read-only against the in-memory `snapshot` dict (`list_files`, `read_file`, literal `search_code`), reserving 10 LLM calls for `verifier.py`, and cap agent reports at 8 concise findings so reasoning-model JSON replies do not truncate.
+- Keep `agent.py` tools strictly read-only against the in-memory `snapshot` dict (`list_files`, `read_file`, literal `search_code`), reserving 10 LLM calls for `verifier.py`, and cap agent reports at 10 findings (one per `(file, rule)`).
+- Group agent seed hits by `(file, rule_id)` with at most 3 groups per `rule_id` and 15 groups total, skipping non-secret comment hits and labeling secret comment hits `(in a comment)` so repeated hits in one file do not crowd out other issues.
+- Warn `verifier.py` explicitly on comment-only cited lines and reject seed/demo/sample data in `VERIFIER_SYSTEM_PROMPT`.
+- Expose `agent_tool_calls` and `dropped_findings` (`[{file, line, reason}]`) at the top level of the `run_scan` report without logging them.
 - Verify up to 10 candidate findings sequentially (`verify_with_llm`, temperature `0.0`) after deterministic `check_finding` validation and `(file, line)` deduplication.
+
+## Step 4c (2026-12-09)
+
+### 1. Files Created or Modified
+- Modified `backend/app/agent.py`: grouped seed hits by `(file, rule_id)` with `MAX_GROUPS_PER_RULE = 3`, skipped non-secret comment hits, marked secret comment hits `(in a comment)`, updated report cap to 10 (one per `(file, rule)`), tracked `tool_calls` in `on_event` and `stats_out`.
+- Modified `backend/app/verifier.py`: added `"Reject seed, demo and sample data."` to `VERIFIER_SYSTEM_PROMPT`, added comment-line warning in `verify_with_llm`, and standardized `check_finding` drop reasons (`file missing`, `line out of range`, `evidence mismatch`, `bad severity`).
+- Modified `backend/app/pipeline.py` & `backend/scripts/run_scan.py`: recorded `dropped_findings` (including `"duplicate"`) and `agent_tool_calls` in the report and CLI summary.
+- Modified `backend/tests/test_agent.py`, `backend/tests/test_verifier.py`, `backend/tests/test_pipeline.py`: added regression tests for seed grouping, per-rule cap, comment handling, `agent_tool_calls` (`0` and `2`), and `dropped_findings` reasons.
+
+### 2. Code Changes
+- `agent.py`: `_build_seed_message` now filters out non-secret `in_comment` hits, groups by `(file, rule_id)`, sorts by `(severity, file, first_line)`, caps at `3` groups per `rule_id` and `15` total, and appends `also at lines: ...` for extra hits; `run_agent` tracks `tool_calls` in tool events and `stats_out`.
+- `verifier.py`: `verify_with_llm` checks if the cited line in `snapshot` starts with `#` or `//` and prepends the comment warning; `check_finding` returns concise short drop reasons.
+- `pipeline.py`: collects `agent_stats["tool_calls"]` and `dropped_findings` from `check_finding` and `deduplicate_findings`.
+
+### 3. Design Decisions
+- Used `stats_out: dict[str, int] | None` in `run_agent` instead of changing its return value from `list` to a tuple so existing callers/tests stay untouched; rejected changing the return type as unnecessarily disruptive.
+- Capped `MAX_GROUPS_PER_RULE` at `3` in `_build_seed_message` rather than allowing unlimited groups per rule so one noisy rule cannot crowd out other vulnerability classes.
+
+### 4. Assumptions
+- Hits passed to `_build_seed_message` include `in_comment` (set by `rules.scan_text`).
+
+### 5. Known Limits or Shortcuts
+- Because secret values in the seed context are masked (`****(N chars)`), the agent copies the masked string as `evidence`, which causes `check_finding` to drop those secret findings with `evidence mismatch` against the unmasked snapshot (`config/env/all.js:8` and `config/env/development.js:6` in `NodeGoat`).
+
+### 6. Commands Run and Results
+- Part A pre-fix `pytest -k "..."` -> 3 failed (seed grouping, verifier comment warning, `agent_tool_calls`/`dropped_findings`).
+- Part C post-fix `pytest -v` -> `75 passed in 3.50s`.
+- Part D live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` -> `Mode: full`, `LLM calls: 9`, `Agent tool calls: 0`, `Elapsed: 29.11s`, `Counts: {'candidates': 10, 'rejected_by_checks': 2, 'rejected_by_verifier': 0, 'verified': 8, 'not_checked': 0}`.
 
 ## Step 4b (2026-12-09)
 
