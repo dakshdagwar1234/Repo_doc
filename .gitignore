@@ -23,3 +23,6 @@ dist/
 *.jsonl
 exports/
 chat_exports/
+
+# Scratch scripts
+scripts/_*.py
