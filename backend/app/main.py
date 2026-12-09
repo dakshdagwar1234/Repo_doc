@@ -1,4 +1,5 @@
 import os
+import time
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -88,12 +89,19 @@ def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
         )
 
     def _run():
+        t_start = time.monotonic()
         owner, repo = parse_repo_url(url)
         sha, branch = get_latest_commit_sha(owner, repo)
+
+        t_tree = time.monotonic()
         files, files_total, truncated = get_file_tree(owner, repo, sha)
-        scan_counts, all_hits = fetch_and_scan(
+        tree_seconds = round(time.monotonic() - t_tree, 3)
+
+        t_scan = time.monotonic()
+        scan_counts, all_hits, _, snapshot_truncated = fetch_and_scan(
             owner, repo, sha, files, timeout_seconds=50.0
         )
+        scan_seconds = round(time.monotonic() - t_scan, 3)
 
         severity_counts = {"high": 0, "medium": 0, "low": 0}
         for hit in all_hits:
@@ -102,12 +110,14 @@ def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
                 severity_counts[sev] += 1
 
         ranked = score_files(files, all_hits, DEPTH_LIMITS[depth])
+        total_seconds = round(time.monotonic() - t_start, 3)
         result: dict[str, object] = {
             "repo": f"{owner}/{repo}",
             "branch": branch,
             "sha": sha[:7],
             "files_total": files_total,
             "truncated": truncated,
+            "snapshot_truncated": snapshot_truncated,
             "files_scanned_by_rules": scan_counts["scanned"],
             "hits": {
                 "counts": {
@@ -117,6 +127,11 @@ def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
                 "items": all_hits[:20],
             },
             "ranked_files": ranked,
+            "timings": {
+                "tree_fetch_seconds": tree_seconds,
+                "download_and_scan_seconds": scan_seconds,
+                "total_seconds": total_seconds,
+            },
             "note": (
                 "Branch selection is not supported; scanning the default branch."
                 if has_branch_in_url(url)
