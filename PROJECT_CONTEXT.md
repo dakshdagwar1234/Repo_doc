@@ -19,24 +19,33 @@ repo_doc/
     ├── requirements.txt
     ├── app/
     │   ├── __init__.py
+    │   ├── agent.py
     │   ├── github.py
+    │   ├── llm.py
     │   ├── main.py
+    │   ├── pipeline.py
     │   ├── ranker.py
-    │   └── rules.py
+    │   ├── rules.py
+    │   └── verifier.py
+    ├── scripts/
+    │   ├── llm_smoke.py
+    │   └── run_scan.py
     └── tests/
+        ├── test_agent.py
         ├── test_github.py
+        ├── test_llm.py
         ├── test_main.py
+        ├── test_pipeline.py
         ├── test_ranker.py
         ├── test_regressions.py
-        └── test_rules.py
+        ├── test_rules.py
+        └── test_verifier.py
 ```
 
 ## Current Status
-- All Step 3b bug fixes are complete, verified by 51 passing pytest tests (`91%` total coverage), and live-checked against `pallets/click` and `OWASP/NodeGoat`.
-- `rules.py` catches real secret names (`SECRET_KEY`, `DB_PASSWORD`, `cookieSecret`, `zapApiKey`), supports unquoted config secrets while ignoring template placeholders and `.example`/`.sample`/`.template` files, masks all secret patterns in every rule's snippet (`AKIA****` or `****(N chars)`), splits lines on `\n`/`\r\n` only, truncates lines at 1000 chars, and skips minified files (avg line > 300 chars).
-- `github.py` reuses a shared `httpx.Client`, scopes `GITHUB_TOKEN` strictly to `api.github.com`, verifies response host is `api.github.com` or `raw.githubusercontent.com`, quotes raw paths, skips symlinks (`120000`), returns up to 3000 tree candidates, and maps `403`/`451`/`429`/`5xx`/invalid JSON cleanly.
-- `ranker.py` pre-selects top 400 candidates via `select_files` (with `+3` for security non-source files), caps test-path hit points at `1` per file, enforces the scan deadline via `executor.shutdown(wait=False, cancel_futures=True)`, fails loudly if `scanned == 0` or `failed > attempted / 2`, and returns a single deterministic result dict.
-- `main.py` parses URLs before error mapping, maps `400`/`403`/`404`/`409`/`429`/`502`/`504`/`500` cleanly, sets `allow_credentials=False`, and exposes `files_scanned`, `files_unreadable`, `files_failed`, and `timed_out`.
+- Step 4 complete: `LLMClient` (`llm.py`), read-only agent loop (`agent.py`), deterministic checks + LLM verifier (`verifier.py`), end-to-end scan pipeline (`pipeline.py`), and CLI runner (`scripts/run_scan.py`) are implemented and tested.
+- 65 offline pytest tests pass in `3.56s`.
+- `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` ran end-to-end in `7.05s`, gracefully falling back to `rules_only` mode (`LLM calls: 1`, `Message: Gemini returned HTTP 404.`) with 18 rule matches returned.
 
 ## Decisions Made
 - Use plain functions with `httpx` in `backend/app/github.py` rather than heavy GitHub SDKs or unnecessary classes, keeping the code simple and readable.
@@ -54,6 +63,50 @@ repo_doc/
 - Cap regex input at 1000 chars/line and skip minified files (avg line length > 300) to prevent regex backtracking stalls.
 - Pre-rank up to 3000 tree candidates down to 400 with `select_files` before downloading, and cap test-path hit points at `1` per file so test files do not crowd out `src/` files.
 - Set `allow_credentials=False` on CORS and never return raw internal exception text in HTTP `500` responses.
+- Default `LLMClient` to Groq (`llama-3.3-70b-versatile`) with Gemini (`gemini-2.5-flash`) fallback using plain `httpx` (no provider SDKs), 30s timeout, 3 retries capped at 20s total wait, and a default 25-call per-scan budget.
+- Keep `agent.py` tools strictly read-only against the in-memory `snapshot` dict (`list_files`, `read_file`, literal `search_code`), reserving 10 LLM calls for `verifier.py`.
+- Verify up to 10 candidate findings sequentially (`verify_with_llm`, temperature `0.0`) after deterministic `check_finding` validation and `(file, line)` deduplication.
+
+## Step 4 (2026-12-09)
+
+### 1. Files Created or Modified
+- Modified `.gitignore`: added `.coverage` and `htmlcov/`.
+- Modified `.env.example`: added `LLM_PROVIDER`, `GROQ_MODEL`, `GEMINI_MODEL`, and `MAX_LLM_CALLS_PER_SCAN`.
+- Modified `backend/app/rules.py`: added `MAX_MINIFIED_FILE_BYTES = 50 * 1024` so minified skip only triggers when avg line length > 300 AND file > 50 KB; allowed optional quote before `:` in `QUOTED_SECRET_RE` for JSON keys.
+- Modified `backend/app/ranker.py`: avoided raising `GitHubError` when `scanned == 0` and `failed == 0` (all files unreadable).
+- Created `backend/app/llm.py`: `LLMClient`, `parse_json_reply`, `LLMError`, `LLMNotConfigured`, `LLMRateLimitError`, `LLMBudgetExceeded`.
+- Created `backend/scripts/llm_smoke.py`: minimal smoke script for `LLMClient`.
+- Created `backend/app/agent.py`: `list_files`, `read_file`, `search_code`, `_build_seed_message`, and `run_agent`.
+- Created `backend/app/verifier.py`: `check_finding`, `deduplicate_findings`, and `verify_with_llm`.
+- Created `backend/app/pipeline.py`: `run_scan` orchestrating fetch, rules, ranking, agent, checks, verifier, and `rules_only` fallback.
+- Created `backend/scripts/run_scan.py`: CLI runner for `run_scan`.
+- Created `backend/tests/test_llm.py`, `backend/tests/test_agent.py`, `backend/tests/test_verifier.py`, `backend/tests/test_pipeline.py`; updated `backend/tests/test_rules.py` and `backend/tests/test_ranker.py`.
+
+### 2. Code Changes
+- `rules.py` & `ranker.py`: tightened minified skip to `> 50 KB` + `avg > 300`; allowed JSON `"api_key": "..."` in `QUOTED_SECRET_RE`; returned empty hits cleanly when all files are unreadable (`failed == 0`).
+- `llm.py`: implemented `LLMClient.complete` with Groq OpenAI-compatible chat completions and Gemini `generateContent` REST endpoints, `Retry-After` / exponential backoff (`1s, 2s, 4s`, max `20s` total wait), single fallback attempt to the other provider, `MAX_LLM_CALLS_PER_SCAN` budget tracking (`calls_used`, `calls_left`), and `parse_json_reply`.
+- `agent.py`: implemented snapshot-only tools (`list_files`, `read_file` capped at 6000 chars, literal `search_code` with `mask_secrets`), seed builder (`MAX_SEED_HITS = 15`, `+-5` line context in `<file_content>` tags, `SECRET_RULE_IDS` filter when `focus="secrets"`), and `run_agent` loop (`max_steps=12`, `RESERVE_CALLS=10`, 2-bad-JSON exit, last 6 history messages, `on_event` trace).
+- `verifier.py`: implemented `check_finding` (file, line bounds, severity, string fields, truncation, `+-2` line whitespace-normalized evidence check), `deduplicate_findings`, and `verify_with_llm` (`+-4` line masked window, temperature `0.0`, parse/LLM errors rejected).
+- `pipeline.py` & `scripts/run_scan.py`: implemented `run_scan` returning the full report dict with `mode` (`full`/`rules_only`), `counts`, `llm_calls`, `rule_matches`, `limitations`, `note`, and `message`, plus CLI runner.
+
+### 3. Design Decisions
+- Used plain `httpx` in `llm.py` instead of `groq` or `google-genai` SDKs to keep dependencies minimal and retry/fallback behaviour transparent.
+- Chose `llama-3.3-70b-versatile` (Groq) and `gemini-2.5-flash` (Gemini) as defaults for strong JSON instruction adherence on free tiers, overridable via `GROQ_MODEL` and `GEMINI_MODEL`.
+- Passed Gemini API key in `x-goog-api-key` header instead of `?key=` URL query parameter so keys never appear in URLs or logs.
+- Verified findings sequentially rather than in parallel to stay within free-tier RPM limits.
+
+### 4. Assumptions
+- Model names configured in `.env` (`GROQ_MODEL`, `GEMINI_MODEL`) are valid for the user's API keys.
+- `run_scan` is called with `focus` in `{"all", "security", "secrets"}` and `depth` in `{"quick", "standard"}`.
+
+### 5. Known Limits or Shortcuts
+- During the live `OWASP/NodeGoat` CLI run, the configured LLM returned `Gemini returned HTTP 404.` (causing graceful `rules_only` fallback); `GEMINI_MODEL` in `.env` may need adjustment for the active AI Studio key.
+- `run_scan` is currently invoked via CLI (`scripts/run_scan.py`); wiring it to a FastAPI endpoint is left for a later step.
+
+### 6. Commands Run and Results
+- Regex proof timing: `exec*2000` = `0.015s`, `execute*2000` = `0.0s`, `parens*1000` = `0.0s`.
+- `.\.venv\Scripts\python.exe -m pytest -v` (in `backend`) -> `65 passed in 3.56s`.
+- `.\.venv\Scripts\python.exe scripts\run_scan.py https://github.com/OWASP/NodeGoat all quick` -> `Mode: rules_only`, `LLM calls: 1`, `Elapsed: 7.05s`, `Message: Gemini returned HTTP 404.`, 18 rule matches printed.
 
 ## Step 3b (2026-12-09)
 
