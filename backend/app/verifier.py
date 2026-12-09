@@ -35,6 +35,9 @@ def check_finding(snapshot: dict[str, str], finding: dict[str, object]) -> tuple
     if line < 1 or line > len(lines):
         return False, "line out of range"
 
+    if lines[line - 1].lstrip().startswith(("#", "//")):
+        return False, "commented line"
+
     severity = str(finding.get("severity", "")).strip().lower()
     if severity not in VALID_SEVERITIES:
         return False, "bad severity"

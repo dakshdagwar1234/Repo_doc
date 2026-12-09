@@ -149,3 +149,38 @@ def test_check_finding_accepts_masked_evidence_for_secret():
     snap_eval = {"app.js": "eval(userInput);\n"}
     eval_finding = {**finding, "file": "app.js", "line": 1, "evidence": "eval(userInput);"}
     assert check_finding(snap_eval, eval_finding) == (True, "ok")
+
+
+def test_check_finding_rejects_comment_only_lines():
+    snap = {
+        "db.js": '// "password": "FAKEFAKEFAKEFAKEFAKEFAKEFAKE12"\n',
+        "app.py": '# api_key = "FAKEFAKEFAKEFAKE1234"\n',
+        "inline.js": "eval(req.body.x); // dangerous\n",
+    }
+    f_js = {
+        "file": "db.js",
+        "line": 1,
+        "severity": "high",
+        "title": "Hardcoded password",
+        "reason": "Password in comment",
+        "fix": "Remove",
+        "evidence": '"password": "****(30 chars)"',
+    }
+    assert check_finding(snap, f_js) == (False, "commented line")
+
+    f_py = {
+        **f_js,
+        "file": "app.py",
+        "evidence": 'api_key = "****(20 chars)"',
+    }
+    assert check_finding(snap, f_py) == (False, "commented line")
+
+    # Inline trailing comment on real code line is NOT dropped
+    f_inline = {
+        **f_js,
+        "file": "inline.js",
+        "title": "Eval",
+        "reason": "Uses eval",
+        "evidence": "eval(req.body.x);",
+    }
+    assert check_finding(snap, f_inline) == (True, "ok")
