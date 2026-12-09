@@ -9,7 +9,8 @@ SECRET_RULE_IDS = {
 }
 
 AUTH_KEYWORDS_RE = re.compile(
-    r"\b(login|auth|token|depends|jwt|require)\b", re.IGNORECASE
+    r"\b(login|auth|token|depends|jwt|require|isloggedin|isadmin|authenticated|authorize|session|passport|middleware|guard|permission|protect)\b",
+    re.IGNORECASE,
 )
 
 CODE_EXTENSIONS = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rb", ".php"}
@@ -53,8 +54,8 @@ RULES = [
         "id": "unsafe-eval-exec",
         "severity": "high",
         "title": "Dynamic eval/exec call",
-        # Require a non-quote first argument so literal eval("1+1") is not flagged
-        "regex": re.compile(r"""\b(?:eval|exec)\s*\(\s*[^"'\s)]"""),
+        # Exclude method calls like obj.exec(...) and literal string arguments
+        "regex": re.compile(r"""(?:^|[^.])\b(?:eval|exec)\s*\(\s*[^"'`\s)]"""),
         "file_types": {".py", ".js", ".ts", ".jsx", ".tsx", ".php", ".rb"},
     },
     {
@@ -126,6 +127,58 @@ RULES = [
             r"^\s*(?:@(?:app|router)\.(?:route|get|post|put|patch|delete)|(?:app|router)\.(?:get|post|put|patch|delete)\s*\()"
         ),
         "file_types": {".py", ".js", ".ts", ".jsx", ".tsx"},
+    },
+    {
+        "id": "nosql-where-injection",
+        "severity": "high",
+        "title": "NoSQL $where operator",
+        "regex": re.compile(r"\$where\b"),
+        "file_types": CODE_EXTENSIONS,
+    },
+    {
+        "id": "unsafe-html",
+        "severity": "medium",
+        "title": "Unsafe HTML injection sink",
+        "regex": re.compile(
+            r"(?:\.innerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\()"
+        ),
+        "file_types": {".js", ".ts", ".jsx", ".tsx", ".html", ".vue", ".svelte"},
+    },
+    {
+        "id": "tls-verification-disabled",
+        "severity": "medium",
+        "title": "TLS certificate verification disabled",
+        "regex": re.compile(
+            r"(?i)(?:\bverify\s*=\s*False\b|\brejectUnauthorized\s*:\s*false\b)"
+        ),
+        "file_types": CODE_EXTENSIONS,
+    },
+    {
+        "id": "open-redirect",
+        "severity": "medium",
+        "title": "Open redirect from request parameter",
+        "regex": re.compile(
+            r"\bredirect\s*\(\s*(?:req\.(?:query|body|params)|request\.args)\b"
+        ),
+        "file_types": CODE_EXTENSIONS,
+    },
+    {
+        "id": "path-from-request",
+        "severity": "medium",
+        "title": "File path derived from request input",
+        "regex": re.compile(
+            r"\b(?:readFile|readFileSync|sendFile|open)\s*\([^)]*\b(?:req|request)\."
+        ),
+        "file_types": CODE_EXTENSIONS,
+    },
+    {
+        "id": "node-exec-variable",
+        "severity": "high",
+        "title": "Node exec() with dynamic command string",
+        "regex": re.compile(
+            r"(?:child_process\.exec|exec)\s*\(\s*(?:`[^`]*\$\{|[^)]*\+)"
+        ),
+        "file_types": {".js", ".ts", ".jsx", ".tsx"},
     },
 ]
 

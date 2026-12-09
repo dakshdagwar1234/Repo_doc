@@ -71,3 +71,43 @@ def test_missing_auth_hint_rule():
 def test_comment_lines_skipped_except_secrets():
     assert scan_text("app.py", "# subprocess.run(cmd, shell=True)") == []
     assert len(scan_text("app.py", '# AWS_KEY = "AKIAFAKEFAKEFAKE0000"')) == 1
+
+
+def test_missing_auth_hint_expanded_keywords():
+    route = 'app.get("/profile", isLoggedIn, profileHandler.displayProfile);'
+    assert scan_text("routes/index.js", route) == []
+
+
+def test_nosql_where_injection_rule():
+    assert len(scan_text("dao.js", 'db.users.find({ $where: "this.a == 1" })')) == 1
+    assert scan_text("dao.js", 'db.users.find({ role: "admin" })') == []
+
+
+def test_unsafe_html_rule():
+    assert len(scan_text("view.js", "el.innerHTML = userInput;")) == 1
+    assert len(scan_text("view.tsx", "<div dangerouslySetInnerHTML={{ __html: html }} />")) == 1
+    assert scan_text("view.js", "el.textContent = userInput;") == []
+
+
+def test_tls_verification_disabled_rule():
+    assert len(scan_text("client.py", "requests.get(url, verify=False)")) == 1
+    assert len(scan_text("client.js", "https.request({ rejectUnauthorized: false })")) == 1
+    assert scan_text("client.py", "requests.get(url, verify=True)") == []
+
+
+def test_open_redirect_rule():
+    assert len(scan_text("auth.js", "res.redirect(req.query.next);")) == 1
+    assert len(scan_text("auth.py", "return redirect(request.args.get('next'))")) == 1
+    assert scan_text("auth.js", 'res.redirect("/dashboard");') == []
+
+
+def test_path_from_request_rule():
+    assert len(scan_text("files.js", "fs.readFile(req.query.file, cb);")) == 1
+    assert len(scan_text("files.py", "open(request.args['path'])")) == 1
+    assert scan_text("files.js", 'fs.readFile("config.json", cb);') == []
+
+
+def test_node_exec_variable_rule():
+    assert len(scan_text("run.js", "child_process.exec(`ls ${dir}`);")) == 1
+    assert len(scan_text("run.js", 'exec("ls " + dir);')) == 1
+    assert scan_text("run.js", 'exec("ls -la");') == []
