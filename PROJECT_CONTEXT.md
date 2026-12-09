@@ -5,7 +5,7 @@ Repo Doctor is a web application where a user pastes a public GitHub repository 
 
 ## Stack
 - **Backend**: Python 3.10, FastAPI, Uvicorn, HTTPX, psycopg[binary] (v3), python-dotenv, pytest (`<9` for Python 3.10.0 compatibility)
-- **Frontend**: Planned (not yet scaffolded)
+- **Frontend**: React 18, Vite 5, react-router-dom v6, plain CSS (`styles.css`), Vitest + `@testing-library/react`
 - **LLM / Database**: Groq / Gemini REST APIs + PostgreSQL (`DATABASE_URL`, `GROQ_API_KEY`, `GEMINI_API_KEY` in `.env.example`)
 
 ## Folder Layout
@@ -45,12 +45,32 @@ repo_doc/
         ├── test_rules.py
         ├── test_scans_api.py
         └── test_verifier.py
+└── frontend/
+    ├── .env.example
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js
+    └── src/
+        ├── App.jsx
+        ├── App.test.jsx
+        ├── api.js
+        ├── main.jsx
+        ├── session.js
+        ├── styles.css
+        ├── testSetup.js
+        ├── components/
+        │   └── Layout.jsx
+        └── pages/
+            ├── History.jsx
+            ├── Home.jsx
+            ├── Report.jsx
+            └── Scan.jsx
 ```
 
 ## Current Status
-- Step 5b complete: backend hardening (regex backtracking fix, agent invalid-arg handling + `read_file` masking + `</file_content` tag neutralization + `focus="security"` secret exclusion, `check_finding` line coercion / min 8-char evidence / field masking, cache correctness + `init_db` retry, `HEAD /health`, gated debug endpoints, CORS on `413`, resilient background runner, and shared `llm.py` `httpx.Client`) implemented and verified.
-- 93 offline pytest tests pass (`1` Postgres roundtrip test skipped because `DATABASE_URL_TEST` is not set).
-- `HEAD /health` returned `200`, `/api/scan-preview` returned `404` by default, and live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` returned `verified: 9` (`dropped_findings: [{'file': 'artifacts/db-reset.js', 'line': 19, 'reason': 'commented line'}]`, `16.72s`).
+- Step 6 complete: bumped `MAX_VERIFY_FINDINGS` to `12` in `backend/app/verifier.py`, scaffolded the React + Vite frontend in `frontend/` (`Home`, `Scan`, `Report`, `History`, `Layout`, `api.js`, `session.js`, `styles.css`), added Vitest + React Testing Library unit tests, and verified `npm run build`.
+- Backend: 93 offline pytest tests pass (`1` Postgres roundtrip test skipped because `DATABASE_URL_TEST` is not set).
+- Frontend: `3 passed` Vitest tests (`App.test.jsx`) and `npm run build` succeeded (`dist/` built in `872ms`). Browser visual check could not run because Chrome DevTools (`DevToolsActivePort`) was unavailable.
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -91,6 +111,45 @@ repo_doc/
 - Run background scans under `threading.Semaphore(2)` with a 240s timeout, mark stale `queued`/`running` scans failed on startup, cache only `mode="full"` scans, and extract client IP from `TRUSTED_PROXY_HOPS` from the right of `X-Forwarded-For`.
 - Gate `/api/repo-check` and `/api/scan-preview` behind `ENABLE_DEBUG_ENDPOINTS=1` (returning `404` by default), register `CORSMiddleware` outermost so `413` responses include CORS headers, and neutralize `</file_content` tags across all agent/verifier data blocks.
 - Share one module-level `httpx.Client` in `llm.py` (`_shared_client`) instead of opening a new client per scan so TLS connections are reused without leaking sockets.
+- Verify up to `12` findings in `verifier.py` (`MAX_VERIFY_FINDINGS = 12`).
+- Use plain React 18 + `react-router-dom` + one `styles.css` (no TypeScript, no UI/state library) with `api.js` as the single `fetch` wrapper and `session.js` storing a `crypto.randomUUID()` session id in `localStorage` with an in-memory fallback.
+
+## Step 6 (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/verifier.py` (and `backend/tests/test_verifier.py`): raised `MAX_VERIFY_FINDINGS` from `10` to `12`.
+- Created `frontend/package.json`, `frontend/package-lock.json`, `frontend/vite.config.js`, `frontend/index.html`, `frontend/.env.example`: Vite + React 18 setup with `react-router-dom` and Vitest/`@testing-library/react`.
+- Created `frontend/src/session.js` & `frontend/src/api.js`: browser session UUID helper and centralized `fetch` client for `/api/scans`, `/api/scans/{id}`, `/api/examples`, `/api/limits`.
+- Created `frontend/src/components/Layout.jsx`, `frontend/src/App.jsx`, `frontend/src/main.jsx`, `frontend/src/styles.css`: app shell, routing (`/`, `/scan/:id`, `/report/:id`, `/history`), responsive styling down to 360px.
+- Created `frontend/src/pages/Home.jsx`, `frontend/src/pages/Scan.jsx`, `frontend/src/pages/Report.jsx`, `frontend/src/pages/History.jsx`: all 4 pages with loading/error/retry states and >5s wake-up notice.
+- Created `frontend/src/testSetup.js` & `frontend/src/App.test.jsx`: offline tests for URL validation, Report severity sorting + `rules_only` banner, and 429 reset time display.
+
+### 2. Code Changes
+- `backend/app/verifier.py`: updated `MAX_VERIFY_FINDINGS = 12` so up to 12 findings are LLM-verified per scan.
+- `frontend/src/session.js`: `getSessionId()` reads/writes `localStorage` under `try/catch` and falls back to a module-level UUID if storage is blocked.
+- `frontend/src/api.js`: `request()` attaches `X-Session-Id`, handles non-OK JSON errors (`.status`, `.message`, `.data`), and maps network failures to the wake-up message; exports `createScan`, `getScan`, `getHistory`, `getExamples`, `getLimits`.
+- `frontend/src/components/Layout.jsx`: renders header (`Home`, `History`), `<main>`, and footer disclaimer.
+- `frontend/src/pages/Home.jsx`: URL form (`https://github.com/` check), Focus/Depth selects, `getLimits` counter, `getExamples` cards, 429 reset-time notice + highlighted examples, >5s wake-up banner, and Retry on network error.
+- `frontend/src/pages/Scan.jsx`: polls `getScan` every 2s (stops on `done`/`failed`, unmount, or 6-minute timeout), renders live `events` trace, status badge, elapsed timer, and 404/error handling.
+- `frontend/src/pages/Report.jsx`: fetches `getScan` once, sorts findings `high -> medium -> low`, renders evidence/reason/fix blocks as plain text, shows `rules_only` banner + `rule_matches` + `hidden_low_note`, `not_checked` count, `limitations`, and `Copy link` button (never renders `debug`).
+- `frontend/src/pages/History.jsx`: loads `getHistory`, links `done` items to `/report/:id` and active items to `/scan/:id`, and displays browser-tied history note.
+
+### 3. Design Decisions
+- Plain CSS (`styles.css`) + React hooks instead of Tailwind/Redux/TypeScript: keeps the frontend dependency footprint minimal and easy to read.
+- Single `api.js` module instead of per-page `fetch` calls: guarantees `X-Session-Id` header injection and consistent error/network-failure handling everywhere.
+
+### 4. Assumptions
+- `VITE_API_URL` points to the running FastAPI backend (default `http://localhost:8000`).
+- `ALLOWED_ORIGINS` on the backend includes the frontend dev/deploy origin.
+
+### 5. Known Limits or Shortcuts
+- Visual browser verification could not run in this environment because Chrome DevTools (`DevToolsActivePort`) was not active; verified via Vitest + React Testing Library (`3 passed`) and Vite production build (`npm run build`).
+
+### 6. Commands Run and Results
+- `backend\.venv\Scripts\python.exe -m pytest -v` (after `MAX_VERIFY_FINDINGS=12`) -> `93 passed, 1 skipped` in `4.11s`.
+- `npm install` (in `frontend/`) -> `added 174 packages, and audited 175 packages in 26s`.
+- `npm test` (in `frontend/`) -> `3 passed (3)` (`App.test.jsx`) in `4.19s`.
+- `npm run build` (in `frontend/`) -> `dist/index.html` (`0.42 kB`), `dist/assets/index-DHqx8qF4.css` (`5.15 kB`), `dist/assets/index-DS0NiWzk.js` (`179.13 kB`) built in `872ms`.
 
 ## Step 5b (2026-12-10)
 
