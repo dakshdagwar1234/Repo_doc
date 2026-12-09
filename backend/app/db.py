@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import uuid
 
 from dotenv import load_dotenv
@@ -76,10 +77,17 @@ def init_db() -> None:
     CREATE INDEX IF NOT EXISTS idx_scans_cache_lookup
         ON scans (owner, repo, commit_sha, focus, depth);
     """
-    with _connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(ddl)
-        conn.commit()
+    for attempt in range(3):
+        try:
+            with _connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(ddl)
+                conn.commit()
+            return
+        except psycopg.OperationalError:
+            if attempt == 2:
+                raise
+            time.sleep(2)
 
 
 def create_scan(
@@ -271,13 +279,15 @@ def find_cached(
                 SELECT id::text AS id, owner, repo, branch, commit_sha,
                        focus, depth, mode, files_scanned, files_total, report
                 FROM scans
-                WHERE owner = %s
-                  AND repo = %s
+                WHERE lower(owner) = lower(%s)
+                  AND lower(repo) = lower(%s)
                   AND commit_sha = %s
                   AND focus = %s
                   AND depth = %s
                   AND status = 'done'
                   AND mode = 'full'
+                  AND COALESCE(report->>'message', '') = ''
+                  AND COALESCE(report->>'timed_out', 'false') = 'false'
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
