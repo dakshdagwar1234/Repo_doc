@@ -155,8 +155,14 @@ def test_crlf_empty_unicode_minified_and_mask_secrets():
     assert len(hits) == 1
     assert hits[0]["line"] == 2
 
-    # Minified file (avg line > 300 chars) is skipped
-    assert scan_text("bundle.js", "eval(x);" * 100) == []
+    # Minified file (avg line > 300 chars AND > 50 KB) is skipped
+    assert scan_text("bundle.js", ("eval(x);" * 100 + "\n") * 100) == []
+
+    # Small one-line 5 KB JSON config IS scanned (under 50 KB)
+    pad = "a" * 4900
+    small_json = f'{{"api_key": "FAKEFAKEFAKEFAKE1234", "pad": "{pad}"}}'
+    json_hits = scan_text("config.json", small_json)
+    assert any(h["rule_id"] == "hardcoded-secret" for h in json_hits)
 
     # mask_secrets masks multiple occurrences in any string
     masked = mask_secrets('k1="AKIAFAKEFAKEFAKE0001" k2="ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKE0000"')

@@ -3,6 +3,7 @@ import re
 
 MAX_LINE_LENGTH = 1000
 MAX_AVG_LINE_LENGTH = 300
+MAX_MINIFIED_FILE_BYTES = 50 * 1024
 
 SECRET_RULE_IDS = {
     "hardcoded-aws-key",
@@ -26,7 +27,7 @@ GITHUB_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
 )
 QUOTED_SECRET_RE = re.compile(
-    r"""(?i)([A-Za-z0-9_]*?(?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*\s*[:=]\s*["'])([^"'\s]{12,})(["'])"""
+    r"""(?i)([A-Za-z0-9_]*?(?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*["']?\s*[:=]\s*["'])([^"'\s]{12,})(["'])"""
 )
 UNQUOTED_SECRET_RE = re.compile(
     r"""(?i)([A-Za-z0-9_]*?(?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*\s*[:=]\s*)([^\s"'#]{12,})"""
@@ -242,7 +243,11 @@ def scan_text(path: str, text: str) -> list[dict[str, object]]:
         return []
 
     lines = split_lines(text)
-    if lines and (len(text) / len(lines)) > MAX_AVG_LINE_LENGTH:
+    if (
+        len(text.encode("utf-8")) > MAX_MINIFIED_FILE_BYTES
+        and lines
+        and (len(text) / len(lines)) > MAX_AVG_LINE_LENGTH
+    ):
         return []
 
     filename = path.rsplit("/", 1)[-1].lower()

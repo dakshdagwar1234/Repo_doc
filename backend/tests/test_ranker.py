@@ -188,3 +188,14 @@ def test_fetch_and_scan_deadline_and_failure_ratio(monkeypatch):
     monkeypatch.setattr(ranker, "get_file_text", rate_fail)
     with pytest.raises(RateLimitError):
         fetch_and_scan("o", "r", "sha", [{"path": "a.py", "size": 5}])
+
+
+def test_fetch_and_scan_all_unreadable_returns_empty_without_raising(monkeypatch):
+    monkeypatch.setattr(ranker, "get_file_text", lambda o, r, p, s: "")
+    res = fetch_and_scan(
+        "o", "r", "sha", [{"path": "a.bin", "size": 50}, {"path": "b.png", "size": 50}]
+    )
+    assert res["scanned"] == 0
+    assert res["unreadable"] == 2
+    assert res["failed"] == 0
+    assert res["hits"] == []

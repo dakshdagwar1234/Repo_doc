@@ -161,7 +161,10 @@ def fetch_and_scan(
         executor.shutdown(wait=False, cancel_futures=True)
 
     attempted = scanned + unreadable + failed
-    if not timed_out and files and (scanned == 0 or (attempted > 0 and failed > attempted / 2)):
+    if not timed_out and files and (
+        (scanned == 0 and failed > 0)
+        or (attempted > 0 and failed > attempted / 2)
+    ):
         if rate_limit_error is not None:
             raise rate_limit_error
         raise GitHubError(
