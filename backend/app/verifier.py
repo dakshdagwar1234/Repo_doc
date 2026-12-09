@@ -1,3 +1,4 @@
+from app.agent import neutralize_tags
 from app.llm import LLMError, parse_json_reply
 from app.ranker import read_snapshot_lines
 from app.rules import mask_secrets, split_lines
@@ -28,6 +29,9 @@ def check_finding(snapshot: dict[str, str], finding: dict[str, object]) -> tuple
         return False, "file missing"
 
     line = finding.get("line")
+    if isinstance(line, str) and line.strip().isdigit():
+        line = int(line.strip())
+        finding["line"] = line
     if not isinstance(line, int) or isinstance(line, bool):
         return False, "line out of range"
 
@@ -47,14 +51,15 @@ def check_finding(snapshot: dict[str, str], finding: dict[str, object]) -> tuple
         if not isinstance(finding.get(field), str):
             return False, f"invalid {field}"
 
-    finding["reason"] = str(finding["reason"]).strip()[:MAX_REASON_CHARS]
-    finding["fix"] = str(finding["fix"]).strip()[:MAX_FIX_CHARS]
+    finding["title"] = mask_secrets(str(finding["title"]).strip())
+    finding["reason"] = mask_secrets(str(finding["reason"]).strip()[:MAX_REASON_CHARS])
+    finding["fix"] = mask_secrets(str(finding["fix"]).strip()[:MAX_FIX_CHARS])
 
-    if not str(finding["title"]).strip() or not finding["reason"]:
+    if not finding["title"] or not finding["reason"]:
         return False, "empty title or reason"
 
     evidence_norm = _normalize_ws(str(finding["evidence"]))
-    if not evidence_norm:
+    if len(evidence_norm) < 8:
         return False, "evidence mismatch"
 
     # Check the cited line plus 2 lines before and after
@@ -96,7 +101,7 @@ def verify_with_llm(
     end = line + 4
 
     snippet = read_snapshot_lines(snapshot, path, start=start, end=end)
-    masked_snippet = mask_secrets(snippet)
+    masked_snippet = neutralize_tags(mask_secrets(snippet))
 
     file_lines = split_lines(snapshot.get(path, ""))
     cited_text = file_lines[line - 1].lstrip() if 1 <= line <= len(file_lines) else ""
