@@ -11,7 +11,7 @@ def test_secret_rules_and_masking():
     secret_hits = scan_text("settings.py", 'api_key = "not-a-real-secret"')
     assert any(h["rule_id"] == "hardcoded-secret" for h in secret_hits)
     assert "not-a-real-secret" not in secret_hits[0]["snippet"]
-    assert "not-****" in secret_hits[0]["snippet"]
+    assert "****(17 chars)" in secret_hits[0]["snippet"]
 
     # Negative: reading from env is safe
     assert scan_text("settings.py", 'api_key = os.getenv("API_KEY")') == []

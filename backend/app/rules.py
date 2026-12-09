@@ -1,6 +1,9 @@
 import os
 import re
 
+MAX_LINE_LENGTH = 1000
+MAX_AVG_LINE_LENGTH = 300
+
 SECRET_RULE_IDS = {
     "hardcoded-aws-key",
     "hardcoded-github-token",
@@ -8,28 +11,41 @@ SECRET_RULE_IDS = {
     "hardcoded-secret",
 }
 
+CONFIG_EXTENSIONS = {".env", ".yml", ".yaml", ".ini", ".properties", ".toml"}
+TEMPLATE_FILE_SUFFIXES = (".example", ".sample", ".template")
+
 AUTH_KEYWORDS_RE = re.compile(
-    r"\b(login|auth|token|depends|jwt|require|isloggedin|isadmin|authenticated|authorize|session|passport|middleware|guard|permission|protect)\b",
+    r"\b(login|auth|token|depends|jwt|login_required|requires?_?auth|ensure_?auth\w*|verify_?token|isloggedin|isadmin|authenticated|authorize|session|passport|middleware|guard|permission|protect)\b",
     re.IGNORECASE,
 )
 
 CODE_EXTENSIONS = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rb", ".php"}
+
+AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+GITHUB_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+)
+QUOTED_SECRET_RE = re.compile(
+    r"""(?i)([A-Za-z0-9_]*?(?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*\s*[:=]\s*["'])([^"'\s]{12,})(["'])"""
+)
+UNQUOTED_SECRET_RE = re.compile(
+    r"""(?i)([A-Za-z0-9_]*?(?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*\s*[:=]\s*)([^\s"'#]{12,})"""
+)
+USED_FOR_SECURITY_FALSE_RE = re.compile(r"(?i)\busedforsecurity\s*=\s*False\b")
 
 RULES = [
     {
         "id": "hardcoded-aws-key",
         "severity": "high",
         "title": "Hardcoded AWS access key",
-        "regex": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "regex": AWS_KEY_RE,
         "file_types": None,
     },
     {
         "id": "hardcoded-github-token",
         "severity": "high",
         "title": "Hardcoded GitHub token",
-        "regex": re.compile(
-            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
-        ),
+        "regex": GITHUB_TOKEN_RE,
         "file_types": None,
     },
     {
@@ -45,9 +61,7 @@ RULES = [
         "id": "hardcoded-secret",
         "severity": "high",
         "title": "Hardcoded secret or credential",
-        "regex": re.compile(
-            r"""(?i)\b(?:api_?key|secret|password|passwd|auth_?token|access_?token)\b\s*[:=]\s*["']([^"'\s]{12,})["']"""
-        ),
+        "regex": QUOTED_SECRET_RE,
         "file_types": None,
     },
     {
@@ -88,7 +102,7 @@ RULES = [
         "severity": "medium",
         "title": "CORS allows all origins (*)",
         "regex": re.compile(
-            r"""(?i)(?:allow_origins|origins|Access-Control-Allow-Origin)\s*[:=]\s*\[?\s*["']\*["']"""
+            r"""(?i)(?:(?:allow_origins|origins|Access-Control-Allow-Origin)\s*[:=]\s*\[?\s*["']\*["']|setHeader\s*\(\s*["']Access-Control-Allow-Origin["']\s*,\s*["']\*["']\s*\)|\bCORS\s*\(\s*[A-Za-z_]\w*\s*\)|\bcors\s*\(\s*\))"""
         ),
         "file_types": None,
     },
@@ -124,7 +138,7 @@ RULES = [
         "severity": "low",
         "title": "Possible missing auth (needs review)",
         "regex": re.compile(
-            r"^\s*(?:@(?:app|router)\.(?:route|get|post|put|patch|delete)|(?:app|router)\.(?:get|post|put|patch|delete)\s*\()"
+            r"^\s*(?:@[A-Za-z_]\w*\.(?:route|get|post|put|patch|delete)\b|(?:app|router)\.(?:get|post|put|patch|delete)\s*\()"
         ),
         "file_types": {".py", ".js", ".ts", ".jsx", ".tsx"},
     },
@@ -183,24 +197,62 @@ RULES = [
 ]
 
 
-def _mask_secret(line: str, match: re.Match[str]) -> str:
-    # Mask captured secret group if present, otherwise mask the full match
-    group_idx = 1 if match.lastindex else 0
-    secret_val = match.group(group_idx)
-    masked = f"{secret_val[:4]}****"
-    start, end = match.span(group_idx)
-    return line[:start] + masked + line[end:]
+def split_lines(text: str) -> list[str]:
+    # Split only on LF/CRLF so form feeds (\x0c) do not shift line numbers
+    return text.replace("\r\n", "\n").split("\n")
+
+
+def _is_template_placeholder(value: str) -> bool:
+    lower = value.lower()
+    if any(marker in lower for marker in ("${", "{{", "changeme", "your-", "your_", "xxxx")):
+        return True
+    if "<" in value and ">" in value:
+        return True
+    if lower.startswith(("os.getenv", "process.env")):
+        return True
+    return False
+
+
+def _is_config_file(path: str) -> bool:
+    filename = path.rsplit("/", 1)[-1].lower()
+    _, ext = os.path.splitext(filename)
+    return filename == ".env" or filename.startswith(".env.") or ext in CONFIG_EXTENSIONS
+
+
+def mask_secrets(text: str) -> str:
+    masked = AWS_KEY_RE.sub("AKIA****", text)
+    masked = GITHUB_TOKEN_RE.sub(
+        lambda m: f"****({len(m.group(0))} chars)", masked
+    )
+
+    def _mask_kv(match: re.Match[str]) -> str:
+        val = match.group(2)
+        if _is_template_placeholder(val):
+            return match.group(0)
+        suffix = match.group(3) if match.lastindex and match.lastindex >= 3 else ""
+        return f"{match.group(1)}****({len(val)} chars){suffix}"
+
+    masked = QUOTED_SECRET_RE.sub(_mask_kv, masked)
+    masked = UNQUOTED_SECRET_RE.sub(_mask_kv, masked)
+    return masked
 
 
 def scan_text(path: str, text: str) -> list[dict[str, object]]:
     if not text:
         return []
 
-    _, ext = os.path.splitext(path.lower())
-    lines = text.splitlines()
+    lines = split_lines(text)
+    if lines and (len(text) / len(lines)) > MAX_AVG_LINE_LENGTH:
+        return []
+
+    filename = path.rsplit("/", 1)[-1].lower()
+    _, ext = os.path.splitext(filename)
+    is_template_file = filename.endswith(TEMPLATE_FILE_SUFFIXES)
+    is_config = _is_config_file(path)
     hits: list[dict[str, object]] = []
 
-    for idx, line in enumerate(lines):
+    for idx, raw_line in enumerate(lines):
+        line = raw_line[:MAX_LINE_LENGTH]
         stripped = line.strip()
         if not stripped:
             continue
@@ -208,33 +260,45 @@ def scan_text(path: str, text: str) -> list[dict[str, object]]:
         is_comment = stripped.startswith("#") or stripped.startswith("//")
 
         for rule in RULES:
+            rule_id = rule["id"]
             allowed_exts = rule["file_types"]
             if allowed_exts is not None and ext not in allowed_exts:
                 continue
 
-            is_secret = rule["id"] in SECRET_RULE_IDS
+            is_secret = rule_id in SECRET_RULE_IDS
             if is_comment and not is_secret:
                 continue
 
+            if rule_id == "hardcoded-secret" and is_template_file:
+                continue
+
             match = rule["regex"].search(line)
+            if not match and rule_id == "hardcoded-secret" and is_config:
+                match = UNQUOTED_SECRET_RE.search(line)
             if not match:
                 continue
 
-            if rule["id"] == "missing-auth-hint":
+            if rule_id == "hardcoded-secret" and _is_template_placeholder(match.group(2)):
+                continue
+
+            if rule_id == "weak-crypto-hash" and USED_FOR_SECURITY_FALSE_RE.search(line):
+                continue
+
+            if rule_id == "missing-auth-hint":
                 # Look at the route line and next 5 lines for any auth-related keyword
                 window = "\n".join(lines[idx : idx + 6])
                 if AUTH_KEYWORDS_RE.search(window):
                     continue
 
-            snippet_source = _mask_secret(line, match) if is_secret else line
+            snippet = line if rule_id == "private-key-header" else mask_secrets(line)
             hits.append(
                 {
                     "file": path,
                     "line": idx + 1,
-                    "rule_id": rule["id"],
+                    "rule_id": rule_id,
                     "severity": rule["severity"],
                     "title": rule["title"],
-                    "snippet": snippet_source.strip()[:200],
+                    "snippet": snippet.strip()[:200],
                 }
             )
 
