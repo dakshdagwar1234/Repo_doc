@@ -4,9 +4,9 @@
 Repo Doctor is a web application where a user pastes a public GitHub repository URL and receives an automated security report.
 
 ## Stack
-- **Backend**: Python 3.10, FastAPI, Uvicorn, HTTPX, python-dotenv, pytest (`<9` for Python 3.10.0 compatibility)
+- **Backend**: Python 3.10, FastAPI, Uvicorn, HTTPX, psycopg[binary] (v3), python-dotenv, pytest (`<9` for Python 3.10.0 compatibility)
 - **Frontend**: Planned (not yet scaffolded)
-- **LLM / Database**: Planned (`DATABASE_URL`, `GROQ_API_KEY`, `GEMINI_API_KEY` placeholders prepared in `.env.example`)
+- **LLM / Database**: Groq / Gemini REST APIs + PostgreSQL (`DATABASE_URL`, `GROQ_API_KEY`, `GEMINI_API_KEY` in `.env.example`)
 
 ## Folder Layout
 ```text
@@ -20,6 +20,7 @@ repo_doc/
     ├── app/
     │   ├── __init__.py
     │   ├── agent.py
+    │   ├── db.py
     │   ├── github.py
     │   ├── llm.py
     │   ├── main.py
@@ -29,9 +30,11 @@ repo_doc/
     │   └── verifier.py
     ├── scripts/
     │   ├── llm_smoke.py
-    │   └── run_scan.py
+    │   ├── run_scan.py
+    │   └── seed_examples.py
     └── tests/
         ├── test_agent.py
+        ├── test_db.py
         ├── test_github.py
         ├── test_llm.py
         ├── test_main.py
@@ -39,13 +42,24 @@ repo_doc/
         ├── test_ranker.py
         ├── test_regressions.py
         ├── test_rules.py
+        ├── test_scans_api.py
         └── test_verifier.py
 ```
 
 ## Current Status
-- Step 4d complete: `check_finding` now accepts masked secret evidence (`****`) by comparing against `mask_secrets` of the cited `+-2` line window while storing only masked evidence, and `agent.py` instructs the model to copy masked secret values verbatim.
-- 77 offline pytest tests pass in `3.80s`.
-- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` completed in `mode: full` (`11` LLM calls, `0` agent tool calls, `14.67s`) with `0` dropped findings (`verified: 10`, `not_checked: 2`), verifying `config/env/all.js:8` (`cookieSecret: "****(30 chars)",`) and `config/env/development.js:6` (`zapApiKey: "****(26 chars)",`) alongside `allocations-dao.js`, `contributions.js`, `server.key`, and `app/routes/index.js:72` (`open-redirect`).
+- Step 5 complete: commented-line findings are dropped in `check_finding`, Postgres storage (`db.py`), background scan API + polling + cache + per-IP/global rate limits (`main.py`), and `scripts/seed_examples.py` are implemented and verified.
+- 83 offline pytest tests pass (`1` Postgres roundtrip test skipped because `DATABASE_URL_TEST` is not set).
+- Live Postgres + Uvicorn `Invoke-RestMethod` proof on `OWASP/NodeGoat` completed (`52.39s`, `verified: 10`, `rejected_by_checks: 1`), cache hit returned `200` (`cached: true`), history returned 2 entries, `MAX_SCANS_PER_IP_PER_DAY=1` returned `429`, and `findings` table held `20` rows.
+
+## API Endpoints
+- `GET /health` — liveness check (`{"status": "ok"}`)
+- `GET /api/repo-check?url=...` — validates repo URL and previews first 10 filtered paths
+- `GET /api/scan-preview?url=...&depth=quick|standard` — synchronous rule scan + file ranking preview
+- `POST /api/scans` — validates `X-Session-Id` + body (`<= 2 KB`), checks cache (`200`), checks per-IP/global limits (`429`), queues background scan (`202`)
+- `GET /api/scans/{id}` — shareable scan status, live `events`, and `report` when done (never returns `session_id`)
+- `GET /api/scans` — session scan history (`X-Session-Id`, newest first, summary fields)
+- `GET /api/examples` — pre-seeded example reports (`is_example=true`)
+- `GET /api/limits` — remaining daily scans for caller IP and global pool plus `resets_at`
 
 ## Decisions Made
 - Use plain functions with `httpx` in `backend/app/github.py` rather than heavy GitHub SDKs or unnecessary classes, keeping the code simple and readable.
@@ -71,6 +85,41 @@ repo_doc/
 - Expose `agent_tool_calls` and `dropped_findings` (`[{file, line, reason}]`) at the top level of the `run_scan` report without logging them.
 - Verify up to 10 candidate findings sequentially (`verify_with_llm`, temperature `0.0`) after deterministic `check_finding` validation and `(file, line)` deduplication.
 - Accept masked `****` evidence in `check_finding` by comparing against `mask_secrets` of the `+-2` line window while always storing `mask_secrets(evidence)` so raw secrets never enter reports.
+- Reject comment-only cited lines (`#` / `//`) in `check_finding` with `"commented line"` while keeping inline trailing comments on code lines.
+- Use `psycopg[binary]` (v3) with one new connection per call (`connect_timeout=10`) and plain parameterized SQL in `db.py` instead of a connection pool or ORM, keeping connection lifecycle simple for a single-process MVP.
+- Run background scans under `threading.Semaphore(2)` with a 240s timeout, mark stale `queued`/`running` scans failed on startup, cache only `mode="full"` scans, and extract client IP from `TRUSTED_PROXY_HOPS` from the right of `X-Forwarded-For`.
+
+## Step 5 (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/verifier.py` & `backend/tests/test_verifier.py`: rejected comment-only lines in `check_finding` with `"commented line"` while preserving inline trailing comments.
+- Modified `backend/requirements.txt` & `.env.example`: added `psycopg[binary]` and rate-limit/proxy env placeholders.
+- Created `backend/app/db.py`: Postgres schema (`scans`, `findings`, `rate_limits`, indexes) and parameterized CRUD/cache/limit helpers.
+- Modified `backend/app/main.py`: added lifespan (`init_db`, `mark_stale_scans_failed`), 2 KB body limit (`413`), CORS header allowlist, background scan runner (`Semaphore(2)`, 240s timeout), and `/api/scans`, `/api/scans/{id}`, `/api/examples`, `/api/limits`.
+- Created `backend/scripts/seed_examples.py`: CLI script to seed `is_example=true` full-mode reports.
+- Created `backend/tests/test_db.py` & `backend/tests/test_scans_api.py`: offline unit tests for DB error handling, scan API, cache, rate limits, `X-Forwarded-For`, and background concurrency.
+
+### 2. Code Changes
+- `verifier.py`: added `lines[line - 1].lstrip().startswith(("#", "//"))` check in `check_finding` returning `(False, "commented line")`.
+- `db.py`: added `init_db`, `create_scan`, `set_status`, `append_event` (200-event cap), `save_report`, `fail_scan`, `get_scan` (omits `session_id`), `list_scans_for_session`, `list_examples`, `find_cached`, `copy_cached_scan`, `delete_examples_for_repo`, `count_fresh_scans_today`, `bump_ip_count`, `get_ip_count`, `mark_stale_scans_failed`.
+- `main.py`: added `limit_request_body` middleware (`413`), `CreateScanRequest` (`extra="forbid"`), `_require_session_id`, `_get_client_ip`, `_has_valid_eval_key`, `_run_scan_background`, and the 5 new scan/example/limits endpoints.
+
+### 3. Design Decisions
+- One connection per DB call (`psycopg.connect(..., connect_timeout=10)`) instead of a connection pool: avoids pool lifecycle/thread-safety complexity while `Semaphore(2)` bounds concurrent scans.
+- In-process `threading.Thread` + `threading.Semaphore(2)` instead of Celery/Redis: zero extra infrastructure for a single-instance deployment, with `mark_stale_scans_failed()` handling restarts cleanly.
+
+### 4. Assumptions
+- `DATABASE_URL` points to a reachable PostgreSQL instance when running the server or `seed_examples.py`.
+- `TRUSTED_PROXY_HOPS` defaults to `1` (single reverse proxy appending the real client IP on the right of `X-Forwarded-For`).
+
+### 5. Known Limits or Shortcuts
+- Postgres roundtrip test in `test_db.py` is skipped unless `DATABASE_URL_TEST` is set.
+- `GET /api/examples` returned `[]` during live proof because `scripts/seed_examples.py` has not been run yet.
+
+### 6. Commands Run and Results
+- Part A pre-fix `pytest tests/test_verifier.py -k test_check_finding_rejects_comment_only_lines -v` -> 1 failed (`(True, 'ok')`).
+- Part E `pytest -v` -> `83 passed, 1 skipped` (`DATABASE_URL_TEST` not set).
+- Part F live `uvicorn` + `Invoke-RestMethod` on `OWASP/NodeGoat`: `POST` -> `queued`, polled `done` in `52.39s` (`10` verified, `1` rejected_by_checks), 2nd `POST` -> `cached: true`, history -> 2 rows, `$env:MAX_SCANS_PER_IP_PER_DAY="1"` -> `429`, `findings` table -> `20` rows.
 
 ## Step 4d (2026-12-09)
 
