@@ -1,19 +1,24 @@
 import json
 import os
 import time
+from urllib.parse import urlparse
 
+from dotenv import load_dotenv
 import httpx
+
+from app.rules import mask_secrets
+
+load_dotenv(override=True)
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 MAX_TOTAL_WAIT_SECONDS = 20.0
+MIN_REASONING_MAX_TOKENS = 800
+MAX_PROVIDER_MSG_CHARS = 150
 
 
 class LLMError(Exception):
@@ -21,7 +26,7 @@ class LLMError(Exception):
 
 
 class LLMNotConfigured(LLMError):
-    """Raised when the required provider API key is missing."""
+    """Raised when the required provider API key or model is missing."""
 
 
 class LLMRateLimitError(LLMError):
@@ -61,6 +66,29 @@ def parse_json_reply(text: str) -> dict:
     return data
 
 
+def _extract_provider_message(response: httpx.Response, keys_to_scrub: list[str]) -> str:
+    raw = ""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            err_obj = data.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                raw = str(err_obj["message"])
+            elif data.get("message"):
+                raw = str(data["message"])
+    except ValueError:
+        raw = response.text
+
+    if not raw:
+        raw = response.text or ""
+    cleaned = " ".join(raw.split())
+    for secret in keys_to_scrub:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = mask_secrets(cleaned)
+    return cleaned[:MAX_PROVIDER_MSG_CHARS]
+
+
 class LLMClient:
     def __init__(
         self,
@@ -80,6 +108,8 @@ class LLMClient:
             self.max_calls = int(raw_budget) if raw_budget else 25
 
         self.calls_used = 0
+        self.last_trace: list[dict[str, object]] = []
+        self.last_error: str | None = None
         self._client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, transport=transport)
 
     @property
@@ -90,33 +120,70 @@ class LLMClient:
         env_var = "GROQ_API_KEY" if provider == "groq" else "GEMINI_API_KEY"
         return os.getenv(env_var, "").strip()
 
+    def _get_model(self, provider: str) -> str:
+        env_var = "GROQ_MODEL" if provider == "groq" else "GEMINI_MODEL"
+        return os.getenv(env_var, "").strip()
+
+    def _build_chain(self) -> list[tuple[str, str]]:
+        primary_key = self._get_api_key(self.provider)
+        if not primary_key:
+            raise LLMNotConfigured(f"{self.provider.capitalize()} API key is not configured.")
+
+        primary_model = self._get_model(self.provider)
+        if not primary_model:
+            env_name = "GROQ_MODEL" if self.provider == "groq" else "GEMINI_MODEL"
+            raise LLMNotConfigured(f"{env_name} is not set")
+
+        chain: list[tuple[str, str]] = [(self.provider, primary_model)]
+
+        if self.provider == "groq":
+            fallback_model = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
+            if fallback_model and fallback_model != primary_model:
+                chain.append(("groq", fallback_model))
+            if self._get_api_key("gemini") and self._get_model("gemini"):
+                chain.append(("gemini", self._get_model("gemini")))
+        else:
+            if self._get_api_key("groq") and self._get_model("groq"):
+                groq_main = self._get_model("groq")
+                chain.append(("groq", groq_main))
+                groq_fb = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
+                if groq_fb and groq_fb != groq_main:
+                    chain.append(("groq", groq_fb))
+
+        return chain
+
     def _send_once(
         self,
         provider: str,
+        model: str,
         system: str,
         messages: list[dict],
         max_tokens: int,
         temperature: float,
-    ) -> str:
+        include_reasoning_effort: bool = True,
+    ) -> tuple[str, str, int]:
         api_key = self._get_api_key(provider)
-        if not api_key:
-            raise LLMNotConfigured(f"{provider.capitalize()} API key is not configured.")
+        keys_to_scrub = [self._get_api_key("groq"), self._get_api_key("gemini")]
 
         if provider == "groq":
-            model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
-            payload = {
+            is_gpt_oss = "gpt-oss" in model.lower()
+            effective_max = (
+                max(max_tokens, MIN_REASONING_MAX_TOKENS) if is_gpt_oss else max_tokens
+            )
+            payload: dict[str, object] = {
                 "model": model,
                 "messages": [{"role": "system", "content": system}, *messages],
-                "max_tokens": max_tokens,
+                "max_tokens": effective_max,
                 "temperature": temperature,
             }
+            if is_gpt_oss and include_reasoning_effort:
+                payload["reasoning_effort"] = "low"
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             }
             url = GROQ_API_URL
         else:
-            model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
             contents = [
                 {
                     "role": "model" if m["role"] == "assistant" else "user",
@@ -138,49 +205,126 @@ class LLMClient:
             }
             url = f"{GEMINI_API_BASE}/{model}:generateContent"
 
+        req_path = urlparse(url).path
+        link_label = f"{provider}/{model}"
+
         try:
             response = self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
-            raise LLMError(f"{provider.capitalize()} request timed out.") from exc
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": None, "category": "timeout", "reason": f"{link_label}: timeout"}
+            )
+            raise LLMError(f"{link_label}: timeout") from exc
         except httpx.RequestError as exc:
-            raise LLMError(f"Network error contacting {provider.capitalize()}.") from exc
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": None, "category": "network error", "reason": f"{link_label}: network error"}
+            )
+            raise LLMError(f"{link_label}: network error") from exc
 
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            err = LLMRateLimitError(f"{provider.capitalize()} rate limit exceeded.")
-            err.retry_after = retry_after  # type: ignore[attr-defined]
+        status = response.status_code
+
+        # If Groq rejects reasoning_effort with HTTP 400, retry once without it
+        if (
+            provider == "groq"
+            and status == 400
+            and include_reasoning_effort
+            and "gpt-oss" in model.lower()
+        ):
+            return self._send_once(
+                provider,
+                model,
+                system,
+                messages,
+                max_tokens,
+                temperature,
+                include_reasoning_effort=False,
+            )
+
+        if status == 429:
+            reason = f"{link_label}: rate limited (429)"
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": 429, "category": "rate limited 429", "reason": reason}
+            )
+            err = LLMRateLimitError(reason)
+            err.retry_after = response.headers.get("Retry-After")  # type: ignore[attr-defined]
             raise err
-        if response.status_code >= 500:
-            err = LLMError(f"{provider.capitalize()} server error (HTTP {response.status_code}).")
+
+        if status >= 500:
+            reason = f"{link_label}: server error ({status})"
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": status, "category": "server error 5xx", "reason": reason}
+            )
+            err = LLMError(reason)
             err.retryable = True  # type: ignore[attr-defined]
             raise err
-        if response.status_code in (401, 403):
-            raise LLMError(f"{provider.capitalize()} rejected the API key.")
+
+        if status in (401, 403):
+            reason = f"{link_label}: key rejected ({status})"
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": status, "category": "key rejected 401/403", "reason": reason}
+            )
+            raise LLMError(reason)
+
+        if status == 404:
+            detail = _extract_provider_message(response, keys_to_scrub)
+            reason = f"{link_label}: model not found (404)" + (f": {detail}" if detail else "")
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": 404, "category": "model not found 404", "reason": reason}
+            )
+            raise LLMError(reason)
+
         if response.is_error:
-            raise LLMError(f"{provider.capitalize()} returned HTTP {response.status_code}.")
+            detail = _extract_provider_message(response, keys_to_scrub)
+            reason = f"{link_label}: HTTP {status}" + (f": {detail}" if detail else "")
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": status, "category": "bad reply", "reason": reason}
+            )
+            raise LLMError(reason)
 
         try:
             data = response.json()
             if provider == "groq":
-                return str(data["choices"][0]["message"]["content"])
-            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+                content = data["choices"][0]["message"]["content"]
+            else:
+                content = data["candidates"][0]["content"]["parts"][0]["text"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise LLMError(f"{provider.capitalize()} returned an unexpected response.") from exc
+            reason = f"{link_label}: bad reply"
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": status, "category": "bad reply", "reason": reason}
+            )
+            raise LLMError(reason) from exc
 
-    def _call_with_retry(
+        if not isinstance(content, str) or not content.strip():
+            reason = f"{link_label}: empty reply"
+            self.last_trace.append(
+                {"provider": provider, "model": model, "path": req_path, "status": status, "category": "empty reply", "reason": reason}
+            )
+            raise LLMError(reason)
+
+        self.last_trace.append(
+            {"provider": provider, "model": model, "path": req_path, "status": status, "category": "ok", "reason": "ok"}
+        )
+        return content, req_path, status
+
+    def _call_link_with_retry(
         self,
         provider: str,
+        model: str,
         system: str,
         messages: list[dict],
         max_tokens: int,
         temperature: float,
-    ) -> str:
-        waited = 0.0
+        waited_so_far: float,
+    ) -> tuple[str, float]:
+        waited = waited_so_far
         last_exc: LLMError | None = None
 
         for attempt in range(MAX_ATTEMPTS):
             try:
-                return self._send_once(provider, system, messages, max_tokens, temperature)
+                content, _, _ = self._send_once(
+                    provider, model, system, messages, max_tokens, temperature
+                )
+                return content, waited
             except LLMRateLimitError as exc:
                 last_exc = exc
                 delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
@@ -215,19 +359,32 @@ class LLMClient:
         max_tokens: int = 800,
         temperature: float = 0.0,
     ) -> str:
-        if not self._get_api_key(self.provider):
-            raise LLMNotConfigured(f"{self.provider.capitalize()} API key is not configured.")
+        chain = self._build_chain()
 
         if self.calls_used >= self.max_calls:
             raise LLMBudgetExceeded("LLM call budget exceeded.")
 
         self.calls_used += 1
-        try:
-            return self._call_with_retry(
-                self.provider, system, messages, max_tokens, temperature
-            )
-        except LLMError:
-            fallback = "gemini" if self.provider == "groq" else "groq"
-            if not self._get_api_key(fallback):
-                raise
-            return self._send_once(fallback, system, messages, max_tokens, temperature)
+        self.last_trace = []
+        self.last_error = None
+        waited = 0.0
+        reasons: list[str] = []
+        all_rate_limited = True
+
+        for provider, model in chain:
+            try:
+                content, waited = self._call_link_with_retry(
+                    provider, model, system, messages, max_tokens, temperature, waited
+                )
+                return content
+            except LLMRateLimitError as exc:
+                reasons.append(str(exc))
+            except LLMError as exc:
+                all_rate_limited = False
+                reasons.append(str(exc))
+
+        combined = "; ".join(reasons)
+        self.last_error = combined
+        if all_rate_limited:
+            raise LLMRateLimitError(combined)
+        raise LLMError(combined)
