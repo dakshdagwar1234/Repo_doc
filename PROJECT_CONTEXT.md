@@ -25,16 +25,18 @@ repo_doc/
     │   └── rules.py
     └── tests/
         ├── test_github.py
+        ├── test_main.py
         ├── test_ranker.py
+        ├── test_regressions.py
         └── test_rules.py
 ```
 
 ## Current Status
-- Project is under Git (`main` branch) and pushed to `https://github.com/dakshdagwar1234/Repo_doc.git`.
-- Rule scanner (`backend/app/rules.py`) now has 19 regex-based security rules (including NoSQL `$where`, unsafe HTML sinks, TLS verification disabled, open redirect, path from request, and Node `exec()` with dynamic strings) and expanded `missing-auth-hint` auth keywords (`isloggedin`, `isadmin`, `authenticated`, `authorize`, `session`, `passport`, `middleware`, `guard`, `permission`, `protect`).
-- File ranker (`backend/app/ranker.py`) uses whole-word path keyword matching (`re.split(r"[^a-z0-9]+", ...)`), restricts keyword/entry-file bonuses to source extensions (`CODE_EXTENSIONS`), caps `low`-severity hit contributions at 3 points per file, penalizes `fixtures/`, `mocks/`, and `__tests__/`, and retains downloaded file text in an in-memory `snapshot` capped at 20 MB (`snapshot_truncated` flag) with `read_snapshot_lines`.
-- `GET /api/scan-preview` returns `snapshot_truncated` and `timings` (`tree_fetch_seconds`, `download_and_scan_seconds`, `total_seconds`).
-- All 28 pytest unit tests pass (no network), and live `/api/scan-preview` checks passed on `pallets/click` and `OWASP/NodeGoat`.
+- All Step 3b bug fixes are complete, verified by 51 passing pytest tests (`91%` total coverage), and live-checked against `pallets/click` and `OWASP/NodeGoat`.
+- `rules.py` catches real secret names (`SECRET_KEY`, `DB_PASSWORD`, `cookieSecret`, `zapApiKey`), supports unquoted config secrets while ignoring template placeholders and `.example`/`.sample`/`.template` files, masks all secret patterns in every rule's snippet (`AKIA****` or `****(N chars)`), splits lines on `\n`/`\r\n` only, truncates lines at 1000 chars, and skips minified files (avg line > 300 chars).
+- `github.py` reuses a shared `httpx.Client`, scopes `GITHUB_TOKEN` strictly to `api.github.com`, verifies response host is `api.github.com` or `raw.githubusercontent.com`, quotes raw paths, skips symlinks (`120000`), returns up to 3000 tree candidates, and maps `403`/`451`/`429`/`5xx`/invalid JSON cleanly.
+- `ranker.py` pre-selects top 400 candidates via `select_files` (with `+3` for security non-source files), caps test-path hit points at `1` per file, enforces the scan deadline via `executor.shutdown(wait=False, cancel_futures=True)`, fails loudly if `scanned == 0` or `failed > attempted / 2`, and returns a single deterministic result dict.
+- `main.py` parses URLs before error mapping, maps `400`/`403`/`404`/`409`/`429`/`502`/`504`/`500` cleanly, sets `allow_credentials=False`, and exposes `files_scanned`, `files_unreadable`, `files_failed`, and `timed_out`.
 
 ## Decisions Made
 - Use plain functions with `httpx` in `backend/app/github.py` rather than heavy GitHub SDKs or unnecessary classes, keeping the code simple and readable.
@@ -48,6 +50,56 @@ repo_doc/
 - Split lowercase file paths on non-alphanumeric boundaries (`re.split(r"[^a-z0-9]+", ...)`) and apply path/entry-file bonuses only to `CODE_EXTENSIONS` so dotfiles and YAML configs do not outrank source code.
 - Cap `low`-severity rule points at `3` per file so noisy hint rules cannot outweigh high/medium findings.
 - Store scanned file text in a 20 MB bounded in-memory `snapshot` dict during `fetch_and_scan` so future agent reads (`read_snapshot_lines`) never re-hit the network.
+- Reuse one module-level `httpx.Client` in `github.py` for connection pooling, and scope `GITHUB_TOKEN` strictly to `api.github.com` while rejecting redirects to untrusted hosts.
+- Cap regex input at 1000 chars/line and skip minified files (avg line length > 300) to prevent regex backtracking stalls.
+- Pre-rank up to 3000 tree candidates down to 400 with `select_files` before downloading, and cap test-path hit points at `1` per file so test files do not crowd out `src/` files.
+- Set `allow_credentials=False` on CORS and never return raw internal exception text in HTTP `500` responses.
+
+## Step 3b (2026-12-09)
+
+### 1. Files Created or Modified
+- Modified `backend/app/rules.py`: substring-based secret name matching, unquoted config secrets, placeholder filtering, `.example`/`.sample`/`.template` skip, `mask_secrets`, `split_lines`, 1000-char line truncation, >300 avg-line minified skip, updated `cors-allow-all`, `missing-auth-hint`, and `weak-crypto-hash`.
+- Modified `backend/app/github.py`: shared `httpx.Client`, `api.github.com`-scoped token, response host allowlist, `quote(path, safe="/")`, symlink skip, 3000-candidate tree cap, `AccessDeniedError` (`403`/`451`), `_parse_json`, removed `read_file` and `RepoTooLargeError`.
+- Modified `backend/app/ranker.py`: `select_files(files, limit=400)`, `+3` for security non-source files, expanded test filename penalties + 1-pt test-path hit cap, dict return from `fetch_and_scan`, `executor.shutdown(wait=False, cancel_futures=True)` deadline enforcement, failure-ratio error, and deterministic hit sorting.
+- Modified `backend/app/main.py`: `parse_repo_url` outside `_handle_github_call`, `400`/`403`/`404`/`409`/`429`/`502`/`504`/`500` status mapping, `allow_credentials=False`, `select_files` integration, and scan-quality fields (`files_scanned`, `files_unreadable`, `files_failed`, `timed_out`).
+- Modified `backend/requirements.txt`: added `pytest-cov`.
+- Created `backend/tests/test_regressions.py` and `backend/tests/test_main.py`; expanded `backend/tests/test_github.py`, `backend/tests/test_rules.py`, and `backend/tests/test_ranker.py`.
+
+### 2. Code Changes
+- `rules.py`:
+  - Replaced `_mask_secret` with `mask_secrets(text)` using `AWS_KEY_RE`, `GITHUB_TOKEN_RE`, `QUOTED_SECRET_RE`, and `UNQUOTED_SECRET_RE`, preserving `private-key-header` lines unmasked.
+  - Added `split_lines(text)` (`text.replace("\r\n", "\n").split("\n")`) so `\x0c` does not shift line numbers.
+  - Updated `scan_text` to skip minified files (`avg > 300`), truncate lines at `1000` chars, skip `hardcoded-secret` on template files/placeholders, and ignore `usedforsecurity=False` on `weak-crypto-hash`.
+- `github.py`:
+  - Added module-level `_client = httpx.Client(...)` and `_parse_json(response)`.
+  - Deleted `read_file` and `RepoTooLargeError`; added `AccessDeniedError`.
+  - Updated `_request_get` to verify `response.url.host` and distinguish rate-limit `403` from access-denied `403`/`451`.
+- `ranker.py`:
+  - Added `_is_security_config_file`, `_is_test_path`, `_is_penalty_path`, and `select_files`.
+  - Refactored `fetch_and_scan` to use `try/finally` with `executor.shutdown(wait=False, cancel_futures=True)`, track `unreadable`/`failed`/`skipped_timeout`/`timed_out`, sort `hits`, and raise on `scanned == 0` or `failed > attempted / 2`.
+- `main.py`:
+  - Moved `parse_repo_url` before `_handle_github_call`, set `allow_credentials=False`, and updated `/api/scan-preview` response fields.
+
+### 3. Design Decisions
+- Used a module-level `httpx.Client` instead of per-request `httpx.get`: cuts live scan time roughly in half (`18.6s` -> `10.2s` on `pallets/click`, `11.6s` -> `5.9s` on `OWASP/NodeGoat`) and makes `MockTransport` injection trivial.
+- Capped test-path hit points at `1` per file rather than `0`: still surfaces test files if a repo has nothing else, while keeping `src/` files ahead.
+- Used `executor.shutdown(wait=False, cancel_futures=True)` instead of `with ThreadPoolExecutor`: `with` blocks until sleeping threads exit, defeating deadline enforcement.
+
+### 4. Assumptions
+- `httpx.Client` is thread-safe for concurrent `GET` calls across the 8 worker threads.
+- Files with average line length > 300 chars are minified/generated and not useful for line-based regex scanning.
+
+### 5. Known Limits or Shortcuts
+- `fetch_and_scan` raises `GitHubError` if `scanned == 0` when `not timed_out` and `files` is non-empty, which also triggers if every file in a repo is binary/unreadable.
+- Stuck worker threads after a deadline are detached (`wait=False`) rather than forcibly killed (Python threads cannot be killed mid-blocking-I/O).
+
+### 6. Commands Run and Results
+- Pre-fix `pytest tests/test_regressions.py -v` -> 5 failed (`SECRET_KEY`/`DB_PASSWORD` missed, unmasked token in TLS snippet, line 4 instead of 3 on `\x0c`, 60.016s on 2s deadline, `RateLimitError` swallowed).
+- Pre-fix regex timing: `exec(` * 20000 = `3.125s`, `.execute(` * 11000 = `1.688s`; post-fix = `0.000000s` for both.
+- Post-fix `.\.venv\Scripts\python.exe -m pytest --cov=app --cov-report=term-missing -v` -> `51 passed in 8.08s`, `TOTAL 91%` (`github.py` 96%, `main.py` 62%, `ranker.py` 99%, `rules.py` 96%).
+- Live `/api/scan-preview` (`pallets/click`): `200`, `10.234s` total (vs `18.578s` prior), `hits: {high: 2, medium: 0, low: 0, total: 2}`, `files_scanned: 165`, `files_unreadable: 6`, `files_failed: 0`, `timed_out: false`, all top 10 in `src/click/`.
+- Live `/api/scan-preview` (`OWASP/NodeGoat`): `200`, `5.891s` total (vs `11.625s` prior), `hits: {high: 9, medium: 2, low: 4, total: 15}`, `files_scanned: 92`, `files_unreadable: 0`, `files_failed: 0`, `timed_out: false`.
+- Concurrent `/health` during live scan: `200 {'status': 'ok'}` in `0.0320s`.
 
 ## Step 3 (2026-12-09)
 
