@@ -106,9 +106,10 @@ export default function Scan() {
           </div>
           <div className="scan-badges">
             <span className={`badge status-${scan?.status || "queued"}`}>
+              {scan?.status === "running" && <span className="pulse-dot" aria-hidden="true" />}
               {scan?.status || "loading"}
             </span>
-            <span className="badge">{elapsedSec}s</span>
+            <span className="elapsed-badge">{elapsedSec}s</span>
           </div>
         </div>
 
@@ -153,16 +154,26 @@ export default function Scan() {
 
         <h2>Live Trace</h2>
         {!scan ? (
-          <p className="muted">Connecting to scan status...</p>
+          <div className="skeleton" aria-busy="true" aria-label="Connecting to scan status">
+            <div className="skeleton-line medium" />
+            <div className="skeleton-line short" />
+            <div className="skeleton-line medium" />
+          </div>
         ) : scan.events.length === 0 ? (
           <p className="muted">Waiting in queue...</p>
         ) : (
-          <ul className="trace-list">
-            {scan.events.map((ev, idx) => (
-              <li key={idx} className="trace-item">
-                {formatEvent(ev)}
-              </li>
-            ))}
+          <ul className="timeline">
+            {scan.events.map((ev, idx) => {
+              const isLatest = idx === scan.events.length - 1;
+              return (
+                <li
+                  key={idx}
+                  className={isLatest ? "timeline-item latest" : "timeline-item"}
+                >
+                  {formatEvent(ev)}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

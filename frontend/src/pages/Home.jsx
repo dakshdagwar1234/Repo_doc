@@ -86,6 +86,7 @@ export default function Home() {
         <p className="subtitle">
           Paste a public GitHub repository URL to run an AI-verified security scan.
         </p>
+        <p className="how-it-works">Scan · Verify · Fix</p>
       </section>
 
       <section className="card">
@@ -178,9 +179,9 @@ export default function Home() {
             </div>
           ) : (
             limits && (
-              <span className="muted">
-                Scans left today: <strong>{limits.scans_left_today_for_you}</strong> (Global:{" "}
-                <strong>{limits.scans_left_today_global}</strong>)
+              <span className="limits-pill">
+                Scans left today: <strong>{limits.scans_left_today_for_you}</strong> · Global:{" "}
+                <strong>{limits.scans_left_today_global}</strong>
               </span>
             )
           )}
@@ -190,9 +191,14 @@ export default function Home() {
       <section className={highlightExamples ? "examples-section highlighted" : "examples-section"}>
         <h2>Try an example</h2>
         {loadingMeta ? (
-          <p className="muted">Loading examples...</p>
+          <div className="card skeleton" aria-busy="true" aria-label="Loading examples">
+            <div className="skeleton-line medium" />
+            <div className="skeleton-line short" />
+          </div>
         ) : examples.length === 0 ? (
-          <p className="muted">No pre-seeded examples available yet.</p>
+          <div className="empty-card">
+            No pre-seeded examples available yet. Paste any public GitHub URL above to start a scan.
+          </div>
         ) : (
           <div className="card-grid">
             {examples.map((ex) => (

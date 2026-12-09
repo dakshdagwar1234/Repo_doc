@@ -8,7 +8,22 @@ export default function Layout({ children }) {
       <header className="site-header">
         <div className="header-inner">
           <Link to="/" className="brand">
-            Repo Doctor
+            <svg
+              className="brand-icon"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 2l7 4v6c0 5-3.5 9.5-7 10-3.5-.5-7-5-7-10V6l7-4z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+            <span>Repo Doctor</span>
           </Link>
           <nav className="nav-links" aria-label="Main navigation">
             <Link to="/" className={pathname === "/" ? "nav-link active" : "nav-link"}>

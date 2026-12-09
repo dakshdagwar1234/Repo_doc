@@ -38,8 +38,9 @@ export default function History() {
         </div>
 
         {loading && (
-          <div>
-            <p>Loading history...</p>
+          <div className="skeleton" aria-busy="true" aria-label="Loading history">
+            <div className="skeleton-line medium" />
+            <div className="skeleton-line short" />
             {slowNotice && (
               <p className="alert alert-info">
                 The server may take up to a minute to wake up.
