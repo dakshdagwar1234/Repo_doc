@@ -40,13 +40,18 @@ def main() -> None:
         f"unreadable={report['files_unreadable']}, failed={report['files_failed']}, "
         f"timed_out={report['timed_out']}"
     )
-    print(f"Mode: {report['mode']} | LLM calls: {report['llm_calls']} | Elapsed: {elapsed}s")
+    print(
+        f"Mode: {report['mode']} | LLM calls: {report['llm_calls']} "
+        f"| Agent tool calls: {report['agent_tool_calls']} | Elapsed: {elapsed}s"
+    )
     if report.get("note"):
         print(f"Note: {report['note']}")
     if report.get("message"):
         print(f"Message: {report['message']}")
 
     print(f"Counts: {report['counts']}")
+    if report.get("dropped_findings"):
+        print(f"Dropped findings ({len(report['dropped_findings'])}): {report['dropped_findings']}")
 
     findings = report["findings"]
     if findings:

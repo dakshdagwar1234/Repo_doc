@@ -94,7 +94,9 @@ def run_scan(
 
     raw_candidates: list[dict[str, object]] = []
     verified_findings: list[dict[str, object]] = []
+    dropped_findings: list[dict[str, object]] = []
     debug_log: list[dict[str, str]] = []
+    agent_stats: dict[str, int] = {"tool_calls": 0}
     rejected_by_checks = 0
     rejected_by_verifier = 0
     not_checked = 0
@@ -112,6 +114,7 @@ def run_scan(
                 focus=focus,
                 on_event=on_event,
                 debug_log=debug_log,
+                stats_out=agent_stats,
             )
         except (LLMNotConfigured, LLMRateLimitError, LLMBudgetExceeded, LLMError) as exc:
             llm_error_msg = f"Stage 'agent' failed: {exc}"
@@ -119,14 +122,31 @@ def run_scan(
         if llm_error_msg is None:
             passed_checks: list[dict[str, object]] = []
             for item in raw_candidates:
-                ok, _ = check_finding(snapshot, item)
+                ok, reason = check_finding(snapshot, item)
                 if ok:
                     passed_checks.append(item)
                 else:
                     rejected_by_checks += 1
+                    dropped_findings.append(
+                        {
+                            "file": item.get("file") if isinstance(item, dict) else "",
+                            "line": item.get("line") if isinstance(item, dict) else 0,
+                            "reason": reason,
+                        }
+                    )
 
             deduped = deduplicate_findings(passed_checks)
-            rejected_by_checks += len(passed_checks) - len(deduped)
+            deduped_ids = {id(d) for d in deduped}
+            for item in passed_checks:
+                if id(item) not in deduped_ids:
+                    rejected_by_checks += 1
+                    dropped_findings.append(
+                        {
+                            "file": item.get("file"),
+                            "line": item.get("line"),
+                            "reason": "duplicate",
+                        }
+                    )
 
             deduped.sort(
                 key=lambda f: (
@@ -213,6 +233,8 @@ def run_scan(
             "not_checked": not_checked,
         },
         "llm_calls": llm.calls_used,
+        "agent_tool_calls": agent_stats["tool_calls"],
+        "dropped_findings": dropped_findings,
         "rule_matches": rule_matches,
         "hidden_low_note": hidden_low_note,
         "debug": debug_log,
