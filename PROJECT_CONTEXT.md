@@ -114,6 +114,35 @@ repo_doc/
 - Verify up to `12` findings in `verifier.py` (`MAX_VERIFY_FINDINGS = 12`).
 - Use plain React 18 + `react-router-dom` + one `styles.css` (no TypeScript, no UI/state library) with `api.js` as the single `fetch` wrapper and `session.js` storing a `crypto.randomUUID()` session id in `localStorage` with an in-memory fallback.
 
+## Step 6b (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `frontend/src/styles.css`: added `:root` design tokens (colours, spacing, radii, shadows, system font stack), `@media (prefers-color-scheme: dark)` dark theme, `@media (prefers-reduced-motion: reduce)`, severity/status badges, timeline, stat tiles, and responsive 360px rules.
+- Modified `frontend/index.html`: updated title, meta description, theme-color, and inline SVG data-URI favicon.
+- Modified `frontend/src/components/Layout.jsx` & `frontend/src/App.jsx`: sticky header with inline SVG shield logo, active nav states, and `*` 404 route.
+- Modified `frontend/src/pages/Home.jsx`, `frontend/src/pages/Scan.jsx`, `frontend/src/pages/History.jsx`: hero "Scan · Verify · Fix" pill, limits pill, example empty-state card, vertical event timeline with pulsing `running` dot, elapsed badge, and loading skeletons.
+- Modified `frontend/src/pages/Report.jsx` & `frontend/src/App.test.jsx`: 4 stat tiles (keeping screen-reader summary), client-side severity filter (`All`, `High`, `Medium`, `Low`), coloured left borders, amber `alert-warn` icon, muted limitations card, and severity filter test.
+
+### 2. Code Changes
+- `styles.css`: defined light/dark CSS custom properties with >=4.5:1 contrast, button/input focus rings, `.timeline`, `.stats-grid`, `.filter-row`, `.finding-card.border-*`, `.skeleton`, and 680px/reduced-motion media queries.
+- `Layout.jsx` & `App.jsx`: added 6-line inline SVG shield icon in the sticky header and `NotFound` fallback route.
+- `Home.jsx`, `Scan.jsx`, `History.jsx`: replaced plain loading text with `.skeleton` blocks, turned limits into `.limits-pill`, and rendered scan events as a `.timeline` with `.latest` emphasis.
+- `Report.jsx` & `App.test.jsx`: added `severityFilter` state and filter buttons, 4 `.stat-tile` cards + `.sr-only` summary, and unit test verifying `High`/`All` filtering.
+
+### 3. Design Decisions
+- Native CSS custom properties + `@media (prefers-color-scheme: dark)` instead of a JS theme toggle or CSS-in-JS: zero extra dependencies and automatic OS theme matching.
+- Client-side `severityFilter` state on `Report.jsx` instead of re-fetching: instant filtering on already-loaded findings in under 20 lines.
+
+### 4. Assumptions
+- Browser supports CSS custom properties, CSS Grid, and `prefers-color-scheme`.
+
+### 5. Known Limits or Shortcuts
+- Visual browser check was not run because Chrome DevTools (`DevToolsActivePort`) was unavailable in this environment; verified via Vitest (`4 passed`) and Vite production build (`npm run build`).
+
+### 6. Commands Run and Results
+- `npm test` (in `frontend/`) -> `4 passed (4)` (`App.test.jsx`) in `9.58s`.
+- `npm run build` (in `frontend/`) -> `dist/index.html` (`1.01 kB`), `dist/assets/index-BC70GJMv.css` (`15.20 kB`), `dist/assets/index-DnIh2Sc-.js` (`182.38 kB`) built in `1.71s`.
+
 ## Step 6 (2026-12-10)
 
 ### 1. Files Created or Modified
