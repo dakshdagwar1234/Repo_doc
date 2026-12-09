@@ -30,11 +30,11 @@ repo_doc/
 ```
 
 ## Current Status
-- GitHub fetcher gaps fixed: `/tree/<branch>` URLs accepted (with default-branch note), empty repos return `EmptyRepoError` (`409`), file tree cap raised to `400` with `truncated` flag returned instead of failing, `get_file_text` added, and CORS reads `ALLOWED_ORIGINS`.
-- Rule scanner (`backend/app/rules.py`) implemented with 13 regex-based security rules, comment skipping (except secrets), and secret masking (`first 4 chars + ****`).
-- File ranker (`backend/app/ranker.py`) implemented with `ThreadPoolExecutor(max_workers=8)` bounded by a 50s scan timeout, severity + path keyword + entry-file scoring, test/docs penalties, and `quick` (10) / `standard` (20) depth limits.
-- `GET /api/scan-preview?url=...&depth=quick|standard` implemented and verified against `pallets/click` and `OWASP/NodeGoat`.
-- All 17 pytest unit tests pass (no network).
+- Project is under Git (`main` branch) and pushed to `https://github.com/dakshdagwar1234/Repo_doc.git`.
+- Rule scanner (`backend/app/rules.py`) now has 19 regex-based security rules (including NoSQL `$where`, unsafe HTML sinks, TLS verification disabled, open redirect, path from request, and Node `exec()` with dynamic strings) and expanded `missing-auth-hint` auth keywords (`isloggedin`, `isadmin`, `authenticated`, `authorize`, `session`, `passport`, `middleware`, `guard`, `permission`, `protect`).
+- File ranker (`backend/app/ranker.py`) uses whole-word path keyword matching (`re.split(r"[^a-z0-9]+", ...)`), restricts keyword/entry-file bonuses to source extensions (`CODE_EXTENSIONS`), caps `low`-severity hit contributions at 3 points per file, penalizes `fixtures/`, `mocks/`, and `__tests__/`, and retains downloaded file text in an in-memory `snapshot` capped at 20 MB (`snapshot_truncated` flag) with `read_snapshot_lines`.
+- `GET /api/scan-preview` returns `snapshot_truncated` and `timings` (`tree_fetch_seconds`, `download_and_scan_seconds`, `total_seconds`).
+- All 28 pytest unit tests pass (no network), and live `/api/scan-preview` checks passed on `pallets/click` and `OWASP/NodeGoat`.
 
 ## Decisions Made
 - Use plain functions with `httpx` in `backend/app/github.py` rather than heavy GitHub SDKs or unnecessary classes, keeping the code simple and readable.
@@ -45,6 +45,51 @@ repo_doc/
 - Return full text via `get_file_text` (returning `""` if >100 KB, binary/null-byte, or non-UTF-8) while keeping `read_file` (100-line cap) intact for future agent use.
 - Restrict CORS in `main.py` to `ALLOWED_ORIGINS` (default `http://localhost:5173`).
 - Represent rules as plain dicts in `RULES` with one compiled regex per rule, masking secret values in snippets (`val[:4] + "****"`).
+- Split lowercase file paths on non-alphanumeric boundaries (`re.split(r"[^a-z0-9]+", ...)`) and apply path/entry-file bonuses only to `CODE_EXTENSIONS` so dotfiles and YAML configs do not outrank source code.
+- Cap `low`-severity rule points at `3` per file so noisy hint rules cannot outweigh high/medium findings.
+- Store scanned file text in a 20 MB bounded in-memory `snapshot` dict during `fetch_and_scan` so future agent reads (`read_snapshot_lines`) never re-hit the network.
+
+## Step 3 (2026-12-09)
+
+### 1. Files Created or Modified
+- Modified `backend/app/ranker.py`: whole-word path keyword matching, source-only bonuses, 3-point low-hit cap, expanded `PENALTY_DIRS`, 20 MB in-memory `snapshot` + `snapshot_truncated` in `fetch_and_scan`, and `read_snapshot_lines`.
+- Modified `backend/app/rules.py`: expanded `AUTH_KEYWORDS_RE`, tightened `unsafe-eval-exec` to exclude method calls (`obj.exec(...)`) and backtick literals, and added 6 new rules (`nosql-where-injection`, `unsafe-html`, `tls-verification-disabled`, `open-redirect`, `path-from-request`, `node-exec-variable`).
+- Modified `backend/app/main.py`: added `snapshot_truncated` and `timings` (`tree_fetch_seconds`, `download_and_scan_seconds`, `total_seconds`) to `/api/scan-preview`.
+- Modified `backend/tests/test_ranker.py`: updated ranking tests (non-source config vs source routes, 3-point low-hit cap, `fixtures`/`mocks`/`__tests__` penalties) and added tests for `read_snapshot_lines` and the 20 MB snapshot cap.
+- Modified `backend/tests/test_rules.py`: added positive/negative tests for all 6 new rules and expanded `missing-auth-hint` keywords.
+- Modified `PROJECT_CONTEXT.md`: updated Current Status, Decisions Made, and added Step 3 log.
+
+### 2. Code Changes
+- `ranker.py`:
+  - Added `MAX_LOW_POINTS_PER_FILE = 3`, `MAX_SNAPSHOT_BYTES = 20 * 1024 * 1024`, `MAX_SNAPSHOT_LINES = 100`, plural keywords (`configs`, `secrets`, `uploads`, `setting`), and `fixtures`, `mocks`, `__tests__` to `PENALTY_DIRS`.
+  - Updated `_score_path` to cap `low` hit points at 3, split paths with `re.split(r"[^a-z0-9]+", lower_path)`, and gate keyword/entry/extension bonuses behind `if ext in CODE_EXTENSIONS:`.
+  - Updated `fetch_and_scan` to store `{path: text}` in `snapshot` up to `max_snapshot_bytes`, setting `snapshot_truncated = True` once full while continuing rule scanning.
+  - Added `read_snapshot_lines(snapshot, path, start=1, end=None)` returning 1-based numbered lines (max 100 per call) or a not-found message without touching the network.
+- `rules.py`:
+  - Expanded `AUTH_KEYWORDS_RE` with `isloggedin|isadmin|authenticated|authorize|session|passport|middleware|guard|permission|protect`.
+  - Updated `unsafe-eval-exec` regex to `(?:^|[^.])\b(?:eval|exec)\s*\(\s*[^"'`\s)]` so `child_process.exec(...)` is not double-counted.
+  - Added `nosql-where-injection`, `unsafe-html`, `tls-verification-disabled`, `open-redirect`, `path-from-request`, and `node-exec-variable`.
+- `main.py`:
+  - Timed tree fetch, download+scan, and total duration using `time.monotonic()` and included `timings` and `snapshot_truncated` in `/api/scan-preview`.
+
+### 3. Design Decisions
+- Put `read_snapshot_lines` in `ranker.py` rather than a separate `snapshot.py` file to keep the codebase compact and avoid unnecessary module sprawl.
+- Excluded `.exec(` method calls from `unsafe-eval-exec` rather than allowing duplicate hits alongside `node-exec-variable`, keeping hit counts accurate.
+- Tracked `snapshot` byte size via `len(text.encode("utf-8"))` so the 20 MB cap reflects actual UTF-8 byte size.
+
+### 4. Assumptions
+- Files downloaded during `fetch_and_scan` remain valid UTF-8 strings as returned by `get_file_text`.
+- `timings` in `/api/scan-preview` uses wall-clock `time.monotonic()` rounded to 3 decimal places.
+
+### 5. Known Limits or Shortcuts
+- `open-redirect` and `path-from-request` target direct request property usage (`req.query`, `req.body`, `req.params`, `request.args`, `req.*`, `request.*`); indirect variable assignments are not tracked without dataflow analysis.
+- `snapshot` is built in memory per `/api/scan-preview` request and discarded after the HTTP response (persistence/agent reading comes in a later step).
+
+### 6. Commands Run and Results
+- `git init -b main` + `git remote add origin https://github.com/dakshdagwar1234/Repo_doc.git` + `git fetch origin` -> empty remote, baseline 3 commits pushed to `origin/main` (`a1e9de1`, `6986ef6`, `dbf245c`).
+- `.\.venv\Scripts\python.exe -m pytest -v` (in `backend`) -> `28 passed in 0.32s`.
+- Live `GET /api/scan-preview?url=https://github.com/pallets/click&depth=quick` -> `200`, `hits: {high: 2, medium: 0, low: 0, total: 2}`, top 10 all Python source files, `timings: {tree_fetch_seconds: 0.687, download_and_scan_seconds: 16.047, total_seconds: 18.578}`.
+- Live `GET /api/scan-preview?url=https://github.com/OWASP/NodeGoat&depth=quick` -> `200`, `hits: {high: 6, medium: 2, low: 4, total: 12}`, `timings: {tree_fetch_seconds: 0.735, download_and_scan_seconds: 9.172, total_seconds: 11.625}`.
 
 ## Step 2 (2026-12-09)
 
