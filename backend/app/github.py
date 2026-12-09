@@ -1,15 +1,15 @@
 import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
 GITHUB_API_BASE = "https://api.github.com"
 RAW_GITHUB_BASE = "https://raw.githubusercontent.com"
+ALLOWED_HOSTS = {"api.github.com", "raw.githubusercontent.com"}
 REQUEST_TIMEOUT_SECONDS = 15.0
 MAX_FILE_SIZE_BYTES = 100 * 1024
-MAX_FILES = 400
-MAX_LINES_PER_READ = 100
+MAX_TREE_CANDIDATES = 3000
 
 SKIP_DIRS = {
     "node_modules",
@@ -55,6 +55,9 @@ SKIP_EXTENSIONS = {
 
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
+# Shared client reused across worker threads; tests can swap its transport
+_client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=True)
+
 
 class GitHubError(Exception):
     """Base exception for GitHub fetching errors."""
@@ -68,54 +71,77 @@ class EmptyRepoError(GitHubError):
     """Raised when the repository has no commits."""
 
 
+class AccessDeniedError(GitHubError):
+    """Raised when GitHub denies access (non-rate-limit 403 or 451)."""
+
+
 class RateLimitError(GitHubError):
     """Raised when GitHub rejects a request due to rate limiting."""
-
-
-class RepoTooLargeError(GitHubError):
-    """Raised when GitHub truncates the repository file tree."""
 
 
 class GitHubTimeoutError(GitHubError):
     """Raised when a request to GitHub times out."""
 
 
-def _build_headers(accept_json: bool = True) -> dict[str, str]:
+def _build_headers(url: str, accept_json: bool = True) -> dict[str, str]:
     headers = {"User-Agent": "Repo-Doctor"}
     if accept_json:
         headers["Accept"] = "application/vnd.github+json"
 
-    token = os.getenv("GITHUB_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    host = urlparse(url).netloc.lower()
+    if host == "api.github.com":
+        token = os.getenv("GITHUB_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
 def _request_get(url: str, accept_json: bool = True) -> httpx.Response:
     try:
-        response = httpx.get(
+        response = _client.get(
             url,
-            headers=_build_headers(accept_json=accept_json),
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            follow_redirects=True,
+            headers=_build_headers(url, accept_json=accept_json),
         )
     except httpx.TimeoutException as exc:
         raise GitHubTimeoutError("Request to GitHub timed out. Please try again.") from exc
     except httpx.RequestError as exc:
         raise GitHubError("Network error while contacting GitHub. Please try again.") from exc
 
+    response_host = (response.url.host or "").lower()
+    if response_host not in ALLOWED_HOSTS:
+        raise GitHubError("Blocked redirect to an untrusted host.")
+
     if response.status_code == 404:
         raise RepoNotFoundError("Repository not found or is private.")
     if response.status_code == 409:
         raise EmptyRepoError("This repository is empty.")
-    if response.status_code in (403, 429):
-        raise RateLimitError(
-            "GitHub API rate limit exceeded. Please try again later or set GITHUB_TOKEN."
-        )
+    if response.status_code == 429:
+        raise RateLimitError("GitHub API rate limit exceeded. Please try again later.")
+    if response.status_code == 403:
+        if (
+            response.headers.get("X-RateLimit-Remaining") == "0"
+            or "Retry-After" in response.headers
+        ):
+            raise RateLimitError(
+                "GitHub API rate limit exceeded. Please try again later."
+            )
+        raise AccessDeniedError("GitHub denied access to this repository.")
+    if response.status_code == 451:
+        raise AccessDeniedError("GitHub denied access to this repository.")
     if response.is_error:
         raise GitHubError(f"GitHub returned an error (HTTP {response.status_code}).")
 
     return response
+
+
+def _parse_json(response: httpx.Response) -> dict:
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise GitHubError("GitHub returned an unexpected response.") from exc
+    if not isinstance(data, dict):
+        raise GitHubError("GitHub returned an unexpected response.")
+    return data
 
 
 def _should_skip_path(path: str) -> bool:
@@ -172,14 +198,14 @@ def has_branch_in_url(url: str) -> bool:
 
 def get_latest_commit_sha(owner: str, repo: str) -> tuple[str, str]:
     repo_resp = _request_get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}")
-    default_branch = repo_resp.json().get("default_branch")
+    default_branch = _parse_json(repo_resp).get("default_branch")
     if not default_branch:
         raise GitHubError("Could not determine the repository's default branch.")
 
     commit_resp = _request_get(
         f"{GITHUB_API_BASE}/repos/{owner}/{repo}/commits/{default_branch}"
     )
-    sha = commit_resp.json().get("sha")
+    sha = _parse_json(commit_resp).get("sha")
     if not sha:
         raise EmptyRepoError("This repository is empty.")
 
@@ -192,7 +218,7 @@ def get_file_tree(
     tree_resp = _request_get(
         f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{sha}?recursive=1"
     )
-    data = tree_resp.json()
+    data = _parse_json(tree_resp)
     truncated = bool(data.get("truncated", False))
 
     files: list[dict[str, int | str]] = []
@@ -200,6 +226,9 @@ def get_file_tree(
 
     for item in data.get("tree", []):
         if item.get("type") != "blob":
+            continue
+        # Skip git symlinks
+        if item.get("mode") == "120000":
             continue
 
         path = item.get("path", "")
@@ -209,16 +238,16 @@ def get_file_tree(
             continue
 
         files_total += 1
-        if len(files) < MAX_FILES:
+        if len(files) < MAX_TREE_CANDIDATES:
             files.append({"path": path, "size": size})
 
     return files, files_total, truncated
 
 
 def get_file_text(owner: str, repo: str, path: str, sha: str) -> str:
-    clean_path = path.lstrip("/")
+    quoted_path = quote(path.lstrip("/"), safe="/")
     raw_resp = _request_get(
-        f"{RAW_GITHUB_BASE}/{owner}/{repo}/{sha}/{clean_path}",
+        f"{RAW_GITHUB_BASE}/{owner}/{repo}/{sha}/{quoted_path}",
         accept_json=False,
     )
 
@@ -233,28 +262,3 @@ def get_file_text(owner: str, repo: str, path: str, sha: str) -> str:
         return content.decode("utf-8")
     except UnicodeDecodeError:
         return ""
-
-
-def read_file(
-    owner: str, repo: str, path: str, sha: str, start: int = 1, end: int | None = None
-) -> str:
-    clean_path = path.lstrip("/")
-    raw_resp = _request_get(
-        f"{RAW_GITHUB_BASE}/{owner}/{repo}/{sha}/{clean_path}",
-        accept_json=False,
-    )
-
-    lines = raw_resp.text.splitlines()
-    start_line = max(1, start)
-    # Enforce a maximum of 100 lines per call
-    max_end = start_line + MAX_LINES_PER_READ - 1
-    end_line = max_end if end is None else min(end, max_end)
-
-    if end_line < start_line:
-        return ""
-
-    selected = lines[start_line - 1 : end_line]
-    return "\n".join(
-        f"{line_num}: {line}"
-        for line_num, line in enumerate(selected, start=start_line)
-    )
