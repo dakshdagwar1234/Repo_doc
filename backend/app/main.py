@@ -1,10 +1,20 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import hmac
 import os
+import threading
 import time
+from typing import Literal
+import uuid
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
+from app import db
 from app.github import (
     AccessDeniedError,
     EmptyRepoError,
@@ -17,24 +27,68 @@ from app.github import (
     has_branch_in_url,
     parse_repo_url,
 )
+from app.llm import LLMClient, LLMError
+from app.pipeline import run_scan
 from app.ranker import DEPTH_LIMITS, fetch_and_scan, score_files, select_files
 
-load_dotenv()
+load_dotenv(override=True)
+
+MAX_BODY_BYTES = 2048
+SCAN_TIMEOUT_SECONDS = 240.0
+_scan_semaphore = threading.Semaphore(2)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init_db()
+    db.mark_stale_scans_failed()
+    yield
+
 
 raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173")
 allowed_origins = [
     origin.strip() for origin in raw_origins.split(",") if origin.strip()
 ] or ["http://localhost:5173"]
 
-app = FastAPI(title="Repo Doctor")
+app = FastAPI(title="Repo Doctor", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["X-Session-Id", "X-Eval-Key", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def limit_request_body(request: Request, call_next):
+    if request.method in ("POST", "PUT", "PATCH"):
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_BODY_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request body too large."},
+                    )
+            except ValueError:
+                pass
+        body = await request.body()
+        if len(body) > MAX_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "Request body too large."},
+            )
+    return await call_next(request)
+
+
+class CreateScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(..., max_length=200)
+    focus: Literal["security", "secrets", "all"] = "all"
+    depth: Literal["quick", "standard"] = "quick"
 
 
 def _handle_github_call(func):
@@ -57,6 +111,72 @@ def _handle_github_call(func):
         raise HTTPException(
             status_code=500, detail="An unexpected internal error occurred."
         ) from exc
+
+
+def _require_session_id(x_session_id: str | None) -> str:
+    if not x_session_id:
+        raise HTTPException(status_code=400, detail="Missing or invalid session id")
+    try:
+        return str(uuid.UUID(x_session_id.strip()))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Missing or invalid session id") from exc
+
+
+def _get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            hops = max(1, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1"))
+            if len(parts) >= hops:
+                return parts[-hops]
+            return parts[-1]
+    return request.client.host if request.client else "unknown"
+
+
+def _has_valid_eval_key(request: Request) -> bool:
+    expected = os.getenv("EVAL_KEY", "").strip()
+    provided = request.headers.get("x-eval-key", "").strip()
+    return bool(expected and provided and hmac.compare_digest(provided, expected))
+
+
+def _next_utc_midnight_iso() -> str:
+    now = datetime.now(timezone.utc)
+    tomorrow = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return tomorrow.isoformat()
+
+
+def _get_limits_config() -> tuple[int, int]:
+    per_ip = int(os.getenv("MAX_SCANS_PER_IP_PER_DAY", "10") or "10")
+    global_max = int(os.getenv("MAX_SCANS_PER_DAY", "20") or "20")
+    return per_ip, global_max
+
+
+def _run_scan_background(scan_id: str, url: str, focus: str, depth: str) -> None:
+    with _scan_semaphore:
+        db.set_status(scan_id, "running")
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(
+                run_scan,
+                url,
+                focus=focus,
+                depth=depth,
+                llm=LLMClient(),
+                on_event=lambda ev: db.append_event(scan_id, ev),
+            )
+            report = future.result(timeout=SCAN_TIMEOUT_SECONDS)
+            db.save_report(scan_id, report)
+        except FuturesTimeoutError:
+            db.fail_scan(scan_id, "Scan took too long")
+        except (GitHubError, LLMError) as exc:
+            db.fail_scan(scan_id, str(exc))
+        except Exception:
+            db.fail_scan(scan_id, "Scan failed due to an unexpected error.")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 @app.get("/health")
@@ -159,3 +279,147 @@ def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
         }
 
     return _handle_github_call(_run)
+
+
+@app.post("/api/scans")
+def create_scan_endpoint(
+    body: CreateScanRequest,
+    request: Request,
+    x_session_id: str | None = Header(default=None),
+):
+    session_id = _require_session_id(x_session_id)
+
+    try:
+        owner, repo = parse_repo_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    sha, branch = _handle_github_call(lambda: get_latest_commit_sha(owner, repo))
+
+    cached = db.find_cached(owner, repo, sha, body.focus, body.depth)
+    if cached is not None:
+        copied = db.copy_cached_scan(str(cached["id"]), session_id, body.url)
+        return JSONResponse(status_code=200, content=copied)
+
+    per_ip_limit, global_limit = _get_limits_config()
+    resets_at = _next_utc_midnight_iso()
+    client_ip = _get_client_ip(request)
+    bypass_ip = _has_valid_eval_key(request)
+
+    if db.count_fresh_scans_today() >= global_limit:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": "Daily global scan limit reached. Please try again tomorrow or browse examples.",
+                "resets_at": resets_at,
+                "examples": True,
+            },
+        )
+
+    if not bypass_ip and db.get_ip_count(client_ip) >= per_ip_limit:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": "Daily scan limit reached for your IP. Please try again tomorrow or browse examples.",
+                "resets_at": resets_at,
+                "examples": True,
+            },
+        )
+
+    scan_id = db.create_scan(
+        session_id,
+        body.url,
+        owner,
+        repo,
+        branch,
+        sha,
+        body.focus,
+        body.depth,
+    )
+    if not bypass_ip:
+        db.bump_ip_count(client_ip)
+
+    thread = threading.Thread(
+        target=_run_scan_background,
+        args=(scan_id, body.url, body.focus, body.depth),
+        daemon=True,
+    )
+    thread.start()
+
+    return JSONResponse(
+        status_code=202,
+        content={"id": scan_id, "status": "queued", "cached": False},
+    )
+
+
+@app.get("/api/scans/{scan_id}")
+def get_scan_endpoint(scan_id: str) -> dict[str, object]:
+    try:
+        valid_id = str(uuid.UUID(scan_id.strip()))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Scan not found.") from exc
+
+    row = db.get_scan(valid_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Scan not found.")
+
+    return {
+        "id": row["id"],
+        "repo": f"{row['owner']}/{row['repo']}",
+        "branch": row["branch"],
+        "sha": str(row["commit_sha"])[:7],
+        "status": row["status"],
+        "mode": row["mode"],
+        "events": row["events"] or [],
+        "report": row["report"] if row["status"] == "done" else None,
+        "error": row["error"],
+        "cached": bool(row["cached"]),
+    }
+
+
+@app.get("/api/scans")
+def list_scans_endpoint(
+    x_session_id: str | None = Header(default=None),
+) -> list[dict[str, object]]:
+    session_id = _require_session_id(x_session_id)
+    rows = db.list_scans_for_session(session_id, limit=50)
+    return [
+        {
+            **r,
+            "created_at": r["created_at"].isoformat()
+            if hasattr(r["created_at"], "isoformat")
+            else r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+@app.get("/api/examples")
+def list_examples_endpoint() -> list[dict[str, object]]:
+    rows = db.list_examples()
+    return [
+        {
+            **r,
+            "created_at": r["created_at"].isoformat()
+            if hasattr(r["created_at"], "isoformat")
+            else r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+@app.get("/api/limits")
+def get_limits_endpoint(
+    request: Request,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, object]:
+    per_ip_limit, global_limit = _get_limits_config()
+    client_ip = _get_client_ip(request)
+    ip_used = db.get_ip_count(client_ip)
+    global_used = db.count_fresh_scans_today()
+
+    return {
+        "scans_left_today_for_you": max(0, per_ip_limit - ip_used),
+        "scans_left_today_global": max(0, global_limit - global_used),
+        "resets_at": _next_utc_midnight_iso(),
+    }
