@@ -20,7 +20,7 @@ def _print_event(event: dict[str, object]) -> None:
 
 
 def main() -> None:
-    load_dotenv()
+    load_dotenv(override=True)
     if len(sys.argv) < 2:
         print("Usage: python scripts/run_scan.py <github_url> [focus] [depth]")
         sys.exit(1)
@@ -62,7 +62,14 @@ def main() -> None:
     if report["rule_matches"]:
         print(f"\nRule Matches (not LLM-verified, showing {len(report['rule_matches'])}):")
         for m in report["rule_matches"]:
-            print(f"  - [{m['severity']}] {m['rule_id']} at {m['file']}:{m['line']}: {m['snippet']}")
+            print(f"  - [{m['severity']}] {m['title']} ({m['rule_id']}) at {m['file']}:{m['line']}: {m['snippet']}")
+        if report.get("hidden_low_note"):
+            print(f"  ({report['hidden_low_note']})")
+
+    if report.get("debug"):
+        print(f"\nDebug parse failures ({len(report['debug'])}):")
+        for entry in report["debug"]:
+            print(f"  - [{entry['stage']}] {entry['category']}: {entry['sample']}")
 
     print(f"\nLimitations: {report['limitations']}")
 

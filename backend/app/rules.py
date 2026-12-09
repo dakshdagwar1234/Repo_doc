@@ -304,6 +304,7 @@ def scan_text(path: str, text: str) -> list[dict[str, object]]:
                     "severity": rule["severity"],
                     "title": rule["title"],
                     "snippet": snippet.strip()[:200],
+                    "in_comment": is_comment,
                 }
             )
 

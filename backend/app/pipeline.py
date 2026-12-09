@@ -27,11 +27,39 @@ LIMITATIONS_TEXT = (
     "and only the most risky files are read by the AI."
 )
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+MAX_RULE_MATCHES = 15
 
 
 def _emit(on_event, event: dict[str, object]) -> None:
     if on_event is not None:
         on_event(event)
+
+
+def _format_rule_matches(
+    rule_hits: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], str]:
+    non_low = [h for h in rule_hits if h.get("severity") != "low"]
+    low_hidden = len(rule_hits) - len(non_low)
+    non_low.sort(
+        key=lambda h: (
+            SEVERITY_ORDER.get(str(h.get("severity")), 9),
+            str(h.get("file", "")),
+            int(h.get("line", 0)),  # type: ignore[arg-type]
+        )
+    )
+
+    formatted: list[dict[str, object]] = []
+    for hit in non_low[:MAX_RULE_MATCHES]:
+        entry = {**hit, "label": "not LLM-verified"}
+        snippet = str(entry.get("snippet", "")).lstrip()
+        if entry.get("in_comment") or snippet.startswith(("#", "//")):
+            title = str(entry.get("title", ""))
+            if not title.endswith(" (in a comment)"):
+                entry["title"] = f"{title} (in a comment)"
+        formatted.append(entry)
+
+    note = f"{low_hidden} low-severity hints hidden"
+    return formatted, note
 
 
 def run_scan(
@@ -66,6 +94,7 @@ def run_scan(
 
     raw_candidates: list[dict[str, object]] = []
     verified_findings: list[dict[str, object]] = []
+    debug_log: list[dict[str, str]] = []
     rejected_by_checks = 0
     rejected_by_verifier = 0
     not_checked = 0
@@ -82,7 +111,12 @@ def run_scan(
                 rule_hits,
                 focus=focus,
                 on_event=on_event,
+                debug_log=debug_log,
             )
+        except (LLMNotConfigured, LLMRateLimitError, LLMBudgetExceeded, LLMError) as exc:
+            llm_error_msg = f"Stage 'agent' failed: {exc}"
+
+        if llm_error_msg is None:
             passed_checks: list[dict[str, object]] = []
             for item in raw_candidates:
                 ok, _ = check_finding(snapshot, item)
@@ -92,7 +126,6 @@ def run_scan(
                     rejected_by_checks += 1
 
             deduped = deduplicate_findings(passed_checks)
-            # Duplicate findings dropped during deduplication count under rejected_by_checks
             rejected_by_checks += len(passed_checks) - len(deduped)
 
             deduped.sort(
@@ -109,7 +142,7 @@ def run_scan(
             for idx, item in enumerate(to_verify, start=1):
                 if llm.calls_left <= 0:
                     not_checked += len(to_verify) - idx + 1
-                    llm_error_msg = "LLM call budget exhausted during verification."
+                    llm_error_msg = "Stage 'verifier' failed: LLM call budget exhausted."
                     break
 
                 _emit(
@@ -119,7 +152,9 @@ def run_scan(
                         "message": f"verifying finding {idx} of {len(to_verify)}",
                     },
                 )
-                verdict, _ = verify_with_llm(llm, snapshot, item)
+                verdict, why = verify_with_llm(
+                    llm, snapshot, item, debug_log=debug_log
+                )
                 if verdict == "confirmed":
                     verified_findings.append(
                         {
@@ -132,10 +167,20 @@ def run_scan(
                             "evidence": mask_secrets(str(item["evidence"])),
                         }
                     )
+                elif why.startswith("LLM error:"):
+                    llm_error_msg = f"Stage 'verifier' failed: {why.removeprefix('LLM error: ').strip()}"
+                    rejected_by_verifier += 1
+                    not_checked += len(to_verify) - idx
+                    break
                 else:
                     rejected_by_verifier += 1
-        except (LLMNotConfigured, LLMRateLimitError, LLMBudgetExceeded, LLMError) as exc:
-            llm_error_msg = str(exc)
+
+    if (
+        llm_error_msg is None
+        and not raw_candidates
+        and any(d.get("stage") == "agent" for d in debug_log)
+    ):
+        llm_error_msg = "Stage 'agent' failed: model reply was invalid or truncated JSON."
 
     if verified_findings:
         mode = "full"
@@ -144,11 +189,10 @@ def run_scan(
     else:
         mode = "full"
 
-    rule_matches = (
-        [{**h, "label": "not LLM-verified"} for h in rule_hits[:20]]
-        if mode == "rules_only"
-        else []
-    )
+    if mode == "rules_only":
+        rule_matches, hidden_low_note = _format_rule_matches(rule_hits)
+    else:
+        rule_matches, hidden_low_note = [], None
 
     return {
         "repo": f"{owner}/{repo}",
@@ -170,6 +214,8 @@ def run_scan(
         },
         "llm_calls": llm.calls_used,
         "rule_matches": rule_matches,
+        "hidden_low_note": hidden_low_note,
+        "debug": debug_log,
         "limitations": LIMITATIONS_TEXT,
         "note": (
             "Branch selection is not supported; scanning the default branch."
