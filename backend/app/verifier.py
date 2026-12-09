@@ -75,7 +75,10 @@ def deduplicate_findings(findings: list[dict[str, object]]) -> list[dict[str, ob
 
 
 def verify_with_llm(
-    llm, snapshot: dict[str, str], finding: dict[str, object]
+    llm,
+    snapshot: dict[str, str],
+    finding: dict[str, object],
+    debug_log: list[dict[str, str]] | None = None,
 ) -> tuple[str, str]:
     path = str(finding["file"])
     line = int(finding["line"])  # type: ignore[arg-type]
@@ -96,15 +99,35 @@ def verify_with_llm(
         reply = llm.complete(
             VERIFIER_SYSTEM_PROMPT,
             [{"role": "user", "content": prompt}],
-            max_tokens=200,
+            max_tokens=800,
             temperature=0.0,
         )
+    except LLMError as exc:
+        return "rejected", f"LLM error: {exc}"
+
+    try:
         parsed = parse_json_reply(reply)
-    except (LLMError, ValueError) as exc:
+    except ValueError as exc:
+        if debug_log is not None:
+            debug_log.append(
+                {
+                    "stage": "verifier",
+                    "category": "bad_reply",
+                    "sample": mask_secrets(reply)[:300],
+                }
+            )
         return "rejected", f"Verification failed: {exc}"
 
     verdict = str(parsed.get("verdict", "")).strip().lower()
     why = str(parsed.get("why", "")).strip()[:MAX_REASON_CHARS]
     if verdict not in ("confirmed", "rejected"):
+        if debug_log is not None:
+            debug_log.append(
+                {
+                    "stage": "verifier",
+                    "category": "bad_reply",
+                    "sample": mask_secrets(reply)[:300],
+                }
+            )
         return "rejected", "Invalid verdict from verifier."
     return verdict, why or "No reason provided."
