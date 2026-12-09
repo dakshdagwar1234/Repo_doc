@@ -165,3 +165,31 @@ def test_pipeline_records_masked_debug_sample_on_bad_reply_and_verifier_stage_er
     assert "AKIAFAKEFAKEFAKE0000" not in report["debug"][0]["sample"]
     assert "AKIA****" in report["debug"][0]["sample"]
     assert len(report["debug"][0]["sample"]) <= 300
+
+
+def test_pipeline_reports_agent_tool_calls_and_dropped_findings(monkeypatch):
+    _patch_github(monkeypatch)
+    llm = FakePipelineLLM(
+        [
+            '{"action": "read_file", "path": "app.py", "start": 1, "end": 5}',
+            '{"action": "report", "findings": ['
+            '{"file": "app.py", "line": 1, "severity": "high", "title": "Eval", "reason": "Uses eval", "fix": "Avoid", "evidence": "eval(user_input)"},'
+            '{"file": "app.py", "line": 1, "severity": "high", "title": "Dup", "reason": "Dup", "fix": "Avoid", "evidence": "eval(user_input)"},'
+            '{"file": "missing.py", "line": 1, "severity": "high", "title": "Bad", "reason": "Bad", "fix": "Fix", "evidence": "x"},'
+            '{"file": "app.py", "line": 99, "severity": "high", "title": "Bad", "reason": "Bad", "fix": "Fix", "evidence": "x"},'
+            '{"file": "app.py", "line": 1, "severity": "high", "title": "Bad", "reason": "Bad", "fix": "Fix", "evidence": "wrong"},'
+            '{"file": "app.py", "line": 1, "severity": "critical", "title": "Bad", "reason": "Bad", "fix": "Fix", "evidence": "eval(user_input)"}'
+            "]}",
+            '{"verdict": "confirmed", "why": "ok"}',
+        ]
+    )
+    report = pipeline.run_scan("https://github.com/o/r", llm=llm)
+    assert report["mode"] == "full"
+    assert report["agent_tool_calls"] == 1
+    assert report["dropped_findings"] == [
+        {"file": "missing.py", "line": 1, "reason": "file missing"},
+        {"file": "app.py", "line": 99, "reason": "line out of range"},
+        {"file": "app.py", "line": 1, "reason": "evidence mismatch"},
+        {"file": "app.py", "line": 1, "reason": "bad severity"},
+        {"file": "app.py", "line": 1, "reason": "duplicate"},
+    ]

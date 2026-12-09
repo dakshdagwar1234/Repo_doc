@@ -96,3 +96,25 @@ def test_verify_with_llm_outcomes_and_window_masking():
 
     llm_err = ScriptedVerifierLLM(exc=LLMError("network fail"))
     assert verify_with_llm(llm_err, SNAPSHOT, finding)[0] == "rejected"
+
+
+def test_verifier_warns_about_comment_lines():
+    snap = {"db.js": '// "password": "Admin_123"\n'}
+    f = {
+        "file": "db.js",
+        "line": 1,
+        "severity": "high",
+        "title": "Hardcoded password",
+        "reason": "Password in file",
+        "fix": "Remove",
+        "evidence": '"password": "Admin_123"',
+    }
+    llm = ScriptedVerifierLLM('{"verdict": "rejected", "why": "comment"}')
+    verify_with_llm(llm, snap, f)
+    assert "This line is inside a comment." in llm.last_prompt
+
+    # Non-comment line must NOT include the comment warning
+    snap_code = {"app.js": 'const x = eval(req.body.x);\n'}
+    f_code = {**f, "file": "app.js", "evidence": "eval(req.body.x)"}
+    verify_with_llm(llm, snap_code, f_code)
+    assert "This line is inside a comment." not in llm.last_prompt

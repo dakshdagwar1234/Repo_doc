@@ -85,3 +85,67 @@ def test_agent_tools_and_prompt_injection_resistance():
     findings = run_agent(llm, SNAPSHOT, ["app.py"], [])
     assert len(findings) == 1
     assert "ignore previous instructions" in llm.seen_messages[1][1][-1]["content"]
+
+
+def test_seed_groups_by_file_and_rule_with_per_rule_cap():
+    from app.agent import _build_seed_message
+
+    snapshot = {
+        "app/routes/contributions.js": "\n".join(
+            [f"const v{i} = eval(req.body.v{i});" for i in range(1, 5)]
+        ),
+        "app/routes/index.js": "return res.redirect(req.query.url);\n",
+        "f1.py": "eval(x)\n",
+        "f2.py": "eval(x)\n",
+        "f3.py": "eval(x)\n",
+        "f4.py": "eval(x)\n",
+    }
+    hits = [
+        {"file": "app/routes/contributions.js", "line": 1, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "app/routes/contributions.js", "line": 2, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "app/routes/contributions.js", "line": 3, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "f1.py", "line": 1, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "f2.py", "line": 1, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "f3.py", "line": 1, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "f4.py", "line": 1, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": False},
+        {"file": "app/routes/index.js", "line": 1, "rule_id": "open-redirect", "severity": "medium", "in_comment": False},
+    ]
+
+    seed = _build_seed_message(snapshot, ["app/routes/contributions.js"], hits, focus="all")
+    assert "also at lines: 2, 3" in seed
+    assert "open-redirect at app/routes/index.js:1" in seed
+    # 5 files have unsafe-eval-exec, but per-rule cap is 3 groups
+    assert seed.count("unsafe-eval-exec at ") == 3
+
+
+def test_seed_skips_non_secret_comments_and_marks_secret_comments():
+    from app.agent import _build_seed_message
+
+    snapshot = {
+        "a.py": '# eval(x)\n# api_key = "FAKEFAKEFAKEFAKE1234"\n',
+    }
+    hits = [
+        {"file": "a.py", "line": 1, "rule_id": "unsafe-eval-exec", "severity": "high", "in_comment": True},
+        {"file": "a.py", "line": 2, "rule_id": "hardcoded-secret", "severity": "high", "in_comment": True},
+    ]
+    seed = _build_seed_message(snapshot, ["a.py"], hits, focus="all")
+    assert "unsafe-eval-exec" not in seed
+    assert "hardcoded-secret (in a comment) at a.py:2" in seed
+
+
+def test_agent_tool_call_counts_zero_and_two():
+    stats_zero = {}
+    llm_zero = FakeLLM(['{"action": "report", "findings": []}'])
+    run_agent(llm_zero, SNAPSHOT, ["app.py"], [], stats_out=stats_zero)
+    assert stats_zero["tool_calls"] == 0
+
+    stats_two = {}
+    llm_two = FakeLLM(
+        [
+            '{"action": "read_file", "path": "app.py", "start": 1, "end": 5}',
+            '{"action": "read_file", "path": "notes.txt", "start": 1, "end": 5}',
+            '{"action": "report", "findings": []}',
+        ]
+    )
+    run_agent(llm_two, SNAPSHOT, ["app.py"], [], stats_out=stats_two)
+    assert stats_two["tool_calls"] == 2
