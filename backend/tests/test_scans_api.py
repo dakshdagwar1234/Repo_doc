@@ -129,14 +129,17 @@ class FakeDB:
     def find_cached(self, owner, repo, sha, focus, depth):
         with self.lock:
             for s in reversed(list(self.scans.values())):
+                report = s.get("report") or {}
                 if (
-                    s["owner"] == owner
-                    and s["repo"] == repo
+                    s["owner"].lower() == owner.lower()
+                    and s["repo"].lower() == repo.lower()
                     and s["commit_sha"] == sha
                     and s["focus"] == focus
                     and s["depth"] == depth
                     and s["status"] == "done"
                     and s["mode"] == "full"
+                    and not report.get("message")
+                    and not report.get("timed_out")
                 ):
                     return s
         return None

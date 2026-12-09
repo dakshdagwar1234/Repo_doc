@@ -19,7 +19,14 @@ def test_health_endpoint():
     assert resp.json() == {"status": "ok"}
 
 
+def test_debug_endpoints_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("ENABLE_DEBUG_ENDPOINTS", raising=False)
+    assert client.get("/api/repo-check", params={"url": "https://github.com/o/r"}).status_code == 404
+    assert client.get("/api/scan-preview", params={"url": "https://github.com/o/r"}).status_code == 404
+
+
 def test_status_code_mappings(monkeypatch):
+    monkeypatch.setenv("ENABLE_DEBUG_ENDPOINTS", "1")
     # 400 bad URL
     resp = client.get("/api/scan-preview", params={"url": "not-a-url"})
     assert resp.status_code == 400
