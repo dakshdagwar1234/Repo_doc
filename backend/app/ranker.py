@@ -3,8 +3,8 @@ import os
 import re
 import time
 
-from app.github import get_file_text
-from app.rules import CODE_EXTENSIONS, scan_text
+from app.github import GitHubError, RateLimitError, get_file_text
+from app.rules import CODE_EXTENSIONS, scan_text, split_lines
 
 SEVERITY_WEIGHTS = {
     "high": 5,
@@ -12,7 +12,15 @@ SEVERITY_WEIGHTS = {
     "low": 1,
 }
 
+SEVERITY_ORDER = {
+    "high": 0,
+    "medium": 1,
+    "low": 2,
+}
+
 MAX_LOW_POINTS_PER_FILE = 3
+MAX_TEST_HIT_POINTS = 1
+MAX_CANDIDATES = 400
 
 HIGH_VALUE_KEYWORDS = {
     "route",
@@ -38,18 +46,8 @@ HIGH_VALUE_KEYWORDS = {
 }
 
 ENTRY_FILENAMES = {"main", "app", "server", "index"}
-PENALTY_DIRS = {
-    "test",
-    "tests",
-    "spec",
-    "example",
-    "examples",
-    "docs",
-    "doc",
-    "fixtures",
-    "mocks",
-    "__tests__",
-}
+TEST_DIRS = {"test", "tests", "spec", "fixtures", "mocks", "__tests__"}
+PENALTY_DIRS = TEST_DIRS | {"example", "examples", "docs", "doc"}
 
 DEPTH_LIMITS = {
     "quick": 10,
@@ -60,6 +58,40 @@ MAX_SNAPSHOT_BYTES = 20 * 1024 * 1024
 MAX_SNAPSHOT_LINES = 100
 
 
+def _is_security_config_file(filename: str) -> bool:
+    return (
+        filename == ".env"
+        or filename.startswith(".env.")
+        or filename == "dockerfile"
+        or filename.startswith("dockerfile.")
+        or filename.startswith("docker-compose")
+        or filename.endswith((".pem", ".key"))
+        or filename in {".npmrc", ".pypirc"}
+    )
+
+
+def _is_test_path(path: str) -> bool:
+    parts = path.lower().split("/")
+    filename = parts[-1]
+    stem, _ = os.path.splitext(filename)
+    if any(part in TEST_DIRS for part in parts[:-1]):
+        return True
+    return (
+        filename == "conftest.py"
+        or stem.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in filename
+        or ".spec." in filename
+    )
+
+
+def _is_penalty_path(path: str) -> bool:
+    if _is_test_path(path):
+        return True
+    parts = path.lower().split("/")
+    return any(part in PENALTY_DIRS for part in parts[:-1])
+
+
 def fetch_and_scan(
     owner: str,
     repo: str,
@@ -67,49 +99,93 @@ def fetch_and_scan(
     files: list[dict[str, int | str]],
     timeout_seconds: float = 50.0,
     max_snapshot_bytes: int = MAX_SNAPSHOT_BYTES,
-) -> tuple[dict[str, int], list[dict[str, object]], dict[str, str], bool]:
+) -> dict[str, object]:
     all_hits: list[dict[str, object]] = []
     snapshot: dict[str, str] = {}
     scanned = 0
+    unreadable = 0
     failed = 0
+    skipped_timeout = 0
     stored_bytes = 0
     snapshot_truncated = False
+    timed_out = False
+    rate_limit_error: RateLimitError | None = None
     deadline = time.monotonic() + timeout_seconds
 
     def _scan_one(path: str) -> tuple[str, list[dict[str, object]]]:
         text = get_file_text(owner, repo, path, sha)
         return text, scan_text(path, text)
 
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    executor = ThreadPoolExecutor(max_workers=8)
+    try:
         futures = {
             executor.submit(_scan_one, str(item["path"])): str(item["path"])
             for item in files
         }
         try:
             for future in as_completed(
-                futures, timeout=max(1.0, deadline - time.monotonic())
+                futures, timeout=max(0.1, deadline - time.monotonic())
             ):
                 path = futures[future]
                 try:
                     text, file_hits = future.result()
-                    all_hits.extend(file_hits)
-                    scanned += 1
-                    if text:
-                        text_bytes = len(text.encode("utf-8"))
-                        if not snapshot_truncated and stored_bytes + text_bytes <= max_snapshot_bytes:
-                            snapshot[path] = text
-                            stored_bytes += text_bytes
-                        else:
-                            snapshot_truncated = True
+                except RateLimitError as exc:
+                    failed += 1
+                    if rate_limit_error is None:
+                        rate_limit_error = exc
+                    continue
                 except Exception:
                     failed += 1
+                    continue
+
+                if not text:
+                    unreadable += 1
+                    continue
+
+                scanned += 1
+                all_hits.extend(file_hits)
+                text_bytes = len(text.encode("utf-8"))
+                if not snapshot_truncated and stored_bytes + text_bytes <= max_snapshot_bytes:
+                    snapshot[path] = text
+                    stored_bytes += text_bytes
+                else:
+                    snapshot_truncated = True
         except FuturesTimeoutError:
+            timed_out = True
             for future in futures:
                 if not future.done():
                     future.cancel()
-                    failed += 1
+                    skipped_timeout += 1
+    finally:
+        # Do not wait on stuck worker threads once the deadline expires
+        executor.shutdown(wait=False, cancel_futures=True)
 
-    return {"scanned": scanned, "failed": failed}, all_hits, snapshot, snapshot_truncated
+    attempted = scanned + unreadable + failed
+    if not timed_out and files and (scanned == 0 or (attempted > 0 and failed > attempted / 2)):
+        if rate_limit_error is not None:
+            raise rate_limit_error
+        raise GitHubError(
+            "GitHub blocked or failed most file downloads. Please try again later."
+        )
+
+    all_hits.sort(
+        key=lambda h: (
+            SEVERITY_ORDER.get(str(h["severity"]), 9),
+            str(h["file"]),
+            int(h["line"]),
+        )
+    )
+
+    return {
+        "hits": all_hits,
+        "snapshot": snapshot,
+        "snapshot_truncated": snapshot_truncated,
+        "scanned": scanned,
+        "unreadable": unreadable,
+        "failed": failed,
+        "skipped_timeout": skipped_timeout,
+        "timed_out": timed_out,
+    }
 
 
 def read_snapshot_lines(
@@ -118,7 +194,7 @@ def read_snapshot_lines(
     if path not in snapshot:
         return f"File not found in snapshot: {path}"
 
-    lines = snapshot[path].splitlines()
+    lines = split_lines(snapshot[path])
     start_line = max(1, start)
     max_end = start_line + MAX_SNAPSHOT_LINES - 1
     end_line = max_end if end is None else min(end, max_end)
@@ -134,7 +210,7 @@ def read_snapshot_lines(
 
 
 def _score_path(path: str, file_hits: list[dict[str, object]]) -> int:
-    score = 0
+    hit_points = 0
     low_points = 0
     for hit in file_hits:
         sev = str(hit["severity"])
@@ -142,10 +218,13 @@ def _score_path(path: str, file_hits: list[dict[str, object]]) -> int:
         if sev == "low":
             low_points += weight
         else:
-            score += weight
-    # Cap low-severity contribution so noisy hint rules cannot dominate
-    score += min(low_points, MAX_LOW_POINTS_PER_FILE)
+            hit_points += weight
+    hit_points += min(low_points, MAX_LOW_POINTS_PER_FILE)
 
+    if _is_test_path(path):
+        hit_points = min(hit_points, MAX_TEST_HIT_POINTS)
+
+    score = hit_points
     lower_path = path.lower()
     parts = lower_path.split("/")
     filename = parts[-1]
@@ -158,11 +237,23 @@ def _score_path(path: str, file_hits: list[dict[str, object]]) -> int:
         if stem in ENTRY_FILENAMES:
             score += 2
         score += 1
+    elif _is_security_config_file(filename):
+        score += 3
 
-    if any(part in PENALTY_DIRS for part in parts[:-1]) or stem.startswith("test_"):
+    if _is_penalty_path(path):
         score -= 5
 
     return score
+
+
+def select_files(
+    files: list[dict[str, int | str]], limit: int = MAX_CANDIDATES
+) -> list[dict[str, int | str]]:
+    ranked = sorted(
+        files,
+        key=lambda item: (-_score_path(str(item["path"]), []), str(item["path"])),
+    )
+    return ranked[:limit]
 
 
 def score_files(

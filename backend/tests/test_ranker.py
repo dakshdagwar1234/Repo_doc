@@ -105,9 +105,9 @@ def test_fetch_and_scan_snapshot_memory_cap(monkeypatch):
         {"path": "c.py", "size": 60},
     ]
 
-    counts, _, snapshot, snapshot_truncated = fetch_and_scan(
+    result = fetch_and_scan(
         "o", "r", "sha", files, max_snapshot_bytes=120
     )
-    assert counts["scanned"] == 3
-    assert len(snapshot) == 2
-    assert snapshot_truncated is True
+    assert result["scanned"] == 3
+    assert len(result["snapshot"]) == 2
+    assert result["snapshot_truncated"] is True
