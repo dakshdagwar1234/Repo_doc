@@ -36,6 +36,7 @@ repo_doc/
         ├── test_agent.py
         ├── test_db.py
         ├── test_github.py
+        ├── test_hardening.py
         ├── test_llm.py
         ├── test_main.py
         ├── test_pipeline.py
@@ -47,9 +48,9 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 5 complete: commented-line findings are dropped in `check_finding`, Postgres storage (`db.py`), background scan API + polling + cache + per-IP/global rate limits (`main.py`), and `scripts/seed_examples.py` are implemented and verified.
-- 83 offline pytest tests pass (`1` Postgres roundtrip test skipped because `DATABASE_URL_TEST` is not set).
-- Live Postgres + Uvicorn `Invoke-RestMethod` proof on `OWASP/NodeGoat` completed (`52.39s`, `verified: 10`, `rejected_by_checks: 1`), cache hit returned `200` (`cached: true`), history returned 2 entries, `MAX_SCANS_PER_IP_PER_DAY=1` returned `429`, and `findings` table held `20` rows.
+- Step 5b complete: backend hardening (regex backtracking fix, agent invalid-arg handling + `read_file` masking + `</file_content` tag neutralization + `focus="security"` secret exclusion, `check_finding` line coercion / min 8-char evidence / field masking, cache correctness + `init_db` retry, `HEAD /health`, gated debug endpoints, CORS on `413`, resilient background runner, and shared `llm.py` `httpx.Client`) implemented and verified.
+- 93 offline pytest tests pass (`1` Postgres roundtrip test skipped because `DATABASE_URL_TEST` is not set).
+- `HEAD /health` returned `200`, `/api/scan-preview` returned `404` by default, and live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` returned `verified: 9` (`dropped_findings: [{'file': 'artifacts/db-reset.js', 'line': 19, 'reason': 'commented line'}]`, `16.72s`).
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -88,6 +89,42 @@ repo_doc/
 - Reject comment-only cited lines (`#` / `//`) in `check_finding` with `"commented line"` while keeping inline trailing comments on code lines.
 - Use `psycopg[binary]` (v3) with one new connection per call (`connect_timeout=10`) and plain parameterized SQL in `db.py` instead of a connection pool or ORM, keeping connection lifecycle simple for a single-process MVP.
 - Run background scans under `threading.Semaphore(2)` with a 240s timeout, mark stale `queued`/`running` scans failed on startup, cache only `mode="full"` scans, and extract client IP from `TRUSTED_PROXY_HOPS` from the right of `X-Forwarded-For`.
+- Gate `/api/repo-check` and `/api/scan-preview` behind `ENABLE_DEBUG_ENDPOINTS=1` (returning `404` by default), register `CORSMiddleware` outermost so `413` responses include CORS headers, and neutralize `</file_content` tags across all agent/verifier data blocks.
+- Share one module-level `httpx.Client` in `llm.py` (`_shared_client`) instead of opening a new client per scan so TLS connections are reused without leaking sockets.
+
+## Step 5b (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/rules.py`: removed lazy `[A-Za-z0-9_]*?` prefix from `QUOTED_SECRET_RE` and `UNQUOTED_SECRET_RE` (reducing worst-case scan time from `3.688s` to `0.031s`).
+- Modified `backend/app/agent.py`: added `neutralize_tags`, masked `read_file` output, excluded `SECRET_RULE_IDS` for `focus="security"`, and caught `(ValueError, TypeError)` on tool args.
+- Modified `backend/app/verifier.py`: coerced digit-string `line` to `int`, required `>= 8`-char normalized evidence, masked `title`/`reason`/`fix`, and applied `neutralize_tags` in `verify_with_llm`.
+- Modified `backend/app/db.py`: made `find_cached` case-insensitive on `owner`/`repo` and excluded reports with `message` or `timed_out=True`; added 3x retry with 2s sleep in `init_db`.
+- Modified `backend/app/main.py` & `.env.example`: added `HEAD /health`, gated `/api/repo-check` & `/api/scan-preview` with `ENABLE_DEBUG_ENDPOINTS=1`, moved `CORSMiddleware` outermost for `413`, and hardened `_run_scan_background`.
+- Modified `backend/app/llm.py`: shared module-level `_shared_client`.
+- Created `backend/tests/test_hardening.py`; updated `backend/tests/test_main.py` and `backend/tests/test_scans_api.py`.
+
+### 2. Code Changes
+- `rules.py`: anchored `QUOTED_SECRET_RE` and `UNQUOTED_SECRET_RE` at the secret keyword instead of `[A-Za-z0-9_]*?`.
+- `agent.py`: added `neutralize_tags`, masked `read_file`, added `focus="security"` filter, wrapped tool calls in `try/except (ValueError, TypeError)`.
+- `verifier.py`: coerced numeric string `line`, enforced `len(evidence_norm) >= 8`, applied `mask_secrets` to `title`/`reason`/`fix`, applied `neutralize_tags` in `verify_with_llm`.
+- `db.py`: updated `find_cached` SQL and added `OperationalError` retry loop in `init_db`.
+- `main.py` & `llm.py`: gated debug endpoints, added `HEAD /health`, reordered `CORSMiddleware` after `limit_request_body`, wrapped `set_status` and `append_event` in `_run_scan_background`, and shared `_shared_client`.
+
+### 3. Design Decisions
+- Shared one module-level `httpx.Client` in `llm.py` instead of creating/closing per scan: reuses TLS connections across scans without socket leaks while still accepting `transport` in tests.
+- Reordered `CORSMiddleware` after `limit_request_body` instead of manually injecting CORS headers into `413` responses: keeps CORS origin matching in one place.
+
+### 4. Assumptions
+- `httpx.Client` is safe for sequential/pooled reuse across scan threads.
+
+### 5. Known Limits or Shortcuts
+- In the live `NodeGoat` scan, `config/env/development.js:6` (`zapApiKey`) was the 11th/12th candidate and fell into `not_checked: 1` due to the 10-item verifier cap.
+
+### 6. Commands Run and Results
+- Part A pre-fix regex timing: `a*900*55` = `1.672s`, `x_*450*55` = `1.953s`; post-fix = `0.0160s` and `0.0150s`.
+- Part A pre-fix `pytest tests/test_hardening.py -v` -> 9 failed.
+- Part C `pytest -v` -> `93 passed, 1 skipped` in `4.06s`.
+- Part D `HEAD /health` -> `200`, `/api/scan-preview` (default) -> `404`, live `NodeGoat` -> `9` verified (`cookieSecret` present), `1` dropped (`db-reset.js:19` `commented line`), `16.72s`.
 
 ## Step 5 (2026-12-10)
 
