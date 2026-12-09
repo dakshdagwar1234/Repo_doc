@@ -6,18 +6,18 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.github import (
+    AccessDeniedError,
     EmptyRepoError,
     GitHubError,
     GitHubTimeoutError,
     RateLimitError,
     RepoNotFoundError,
-    RepoTooLargeError,
     get_file_tree,
     get_latest_commit_sha,
     has_branch_in_url,
     parse_repo_url,
 )
-from app.ranker import DEPTH_LIMITS, fetch_and_scan, score_files
+from app.ranker import DEPTH_LIMITS, fetch_and_scan, score_files, select_files
 
 load_dotenv()
 
@@ -31,7 +31,7 @@ app = FastAPI(title="Repo Doctor")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -41,16 +41,22 @@ def _handle_github_call(func):
     """Run a GitHub-backed handler and map known errors to HTTP status codes."""
     try:
         return func()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except EmptyRepoError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except (RepoTooLargeError, GitHubTimeoutError, GitHubError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GitHubTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except GitHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail="An unexpected internal error occurred."
+        ) from exc
 
 
 @app.get("/health")
@@ -60,8 +66,12 @@ def health() -> dict[str, str]:
 
 @app.get("/api/repo-check")
 def repo_check(url: str = "") -> dict[str, object]:
-    def _run():
+    try:
         owner, repo = parse_repo_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _run():
         sha, _ = get_latest_commit_sha(owner, repo)
         files, files_total, truncated = get_file_tree(owner, repo, sha)
         result: dict[str, object] = {
@@ -83,6 +93,11 @@ def repo_check(url: str = "") -> dict[str, object]:
 
 @app.get("/api/scan-preview")
 def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
+    try:
+        owner, repo = parse_repo_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if depth not in DEPTH_LIMITS:
         raise HTTPException(
             status_code=400, detail="Depth must be 'quick' or 'standard'."
@@ -90,35 +105,39 @@ def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
 
     def _run():
         t_start = time.monotonic()
-        owner, repo = parse_repo_url(url)
         sha, branch = get_latest_commit_sha(owner, repo)
 
         t_tree = time.monotonic()
         files, files_total, truncated = get_file_tree(owner, repo, sha)
+        candidates = select_files(files, limit=400)
         tree_seconds = round(time.monotonic() - t_tree, 3)
 
         t_scan = time.monotonic()
-        scan_counts, all_hits, _, snapshot_truncated = fetch_and_scan(
-            owner, repo, sha, files, timeout_seconds=50.0
+        scan_result = fetch_and_scan(
+            owner, repo, sha, candidates, timeout_seconds=50.0
         )
         scan_seconds = round(time.monotonic() - t_scan, 3)
 
+        all_hits = scan_result["hits"]
         severity_counts = {"high": 0, "medium": 0, "low": 0}
         for hit in all_hits:
             sev = str(hit["severity"])
             if sev in severity_counts:
                 severity_counts[sev] += 1
 
-        ranked = score_files(files, all_hits, DEPTH_LIMITS[depth])
+        ranked = score_files(candidates, all_hits, DEPTH_LIMITS[depth])
         total_seconds = round(time.monotonic() - t_start, 3)
-        result: dict[str, object] = {
+        return {
             "repo": f"{owner}/{repo}",
             "branch": branch,
             "sha": sha[:7],
             "files_total": files_total,
             "truncated": truncated,
-            "snapshot_truncated": snapshot_truncated,
-            "files_scanned_by_rules": scan_counts["scanned"],
+            "snapshot_truncated": scan_result["snapshot_truncated"],
+            "files_scanned": scan_result["scanned"],
+            "files_unreadable": scan_result["unreadable"],
+            "files_failed": scan_result["failed"],
+            "timed_out": scan_result["timed_out"],
             "hits": {
                 "counts": {
                     **severity_counts,
@@ -138,6 +157,5 @@ def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
                 else None
             ),
         }
-        return result
 
     return _handle_github_call(_run)
