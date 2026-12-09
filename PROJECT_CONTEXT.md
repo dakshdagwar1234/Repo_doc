@@ -43,9 +43,10 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 4 complete: `LLMClient` (`llm.py`), read-only agent loop (`agent.py`), deterministic checks + LLM verifier (`verifier.py`), end-to-end scan pipeline (`pipeline.py`), and CLI runner (`scripts/run_scan.py`) are implemented and tested.
-- 65 offline pytest tests pass in `3.56s`.
-- `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` ran end-to-end in `7.05s`, gracefully falling back to `rules_only` mode (`LLM calls: 1`, `Message: Gemini returned HTTP 404.`) with 18 rule matches returned.
+- Step 4b complete: live Groq LLM path (`openai/gpt-oss-120b`, fallback `openai/gpt-oss-20b`), reasoning-model token floor + `reasoning_effort`, full provider fallback chain, per-link safe error reporting, and cleaner `rules_only` output + `debug` parse trace are implemented and verified.
+- 70 offline pytest tests pass in `3.57s`.
+- Live `scripts/llm_smoke.py` returned `ok` (`2 chars`) from `groq` (`openai/gpt-oss-120b`, `/openai/v1/chat/completions`).
+- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` completed in `mode: full` (`8` LLM calls, `25.11s`) with `6` verified findings (`allocations-dao.js:78`, `contributions.js:32,33,34`, `artifacts/cert/server.key:1`, `artifacts/db-reset.js:19`).
 
 ## Decisions Made
 - Use plain functions with `httpx` in `backend/app/github.py` rather than heavy GitHub SDKs or unnecessary classes, keeping the code simple and readable.
@@ -63,9 +64,47 @@ repo_doc/
 - Cap regex input at 1000 chars/line and skip minified files (avg line length > 300) to prevent regex backtracking stalls.
 - Pre-rank up to 3000 tree candidates down to 400 with `select_files` before downloading, and cap test-path hit points at `1` per file so test files do not crowd out `src/` files.
 - Set `allow_credentials=False` on CORS and never return raw internal exception text in HTTP `500` responses.
-- Default `LLMClient` to Groq (`llama-3.3-70b-versatile`) with Gemini (`gemini-2.5-flash`) fallback using plain `httpx` (no provider SDKs), 30s timeout, 3 retries capped at 20s total wait, and a default 25-call per-scan budget.
-- Keep `agent.py` tools strictly read-only against the in-memory `snapshot` dict (`list_files`, `read_file`, literal `search_code`), reserving 10 LLM calls for `verifier.py`.
+- Require explicit `GROQ_MODEL` (`openai/gpt-oss-120b` in `.env.example`, fallback `openai/gpt-oss-20b`) and `GEMINI_MODEL` env vars via `load_dotenv(override=True)` instead of hardcoded defaults, skipping Gemini fallback if `GEMINI_MODEL` or `GEMINI_API_KEY` is unset.
+- For Groq `gpt-oss` reasoning models, send `"reasoning_effort": "low"` (retrying once without it on HTTP `400`) and enforce a `800`-token floor (`max_tokens=1500` in agent, `800` in verifier), ignoring any `"reasoning"` field and treating empty replies as failed links.
+- Keep `agent.py` tools strictly read-only against the in-memory `snapshot` dict (`list_files`, `read_file`, literal `search_code`), reserving 10 LLM calls for `verifier.py`, and cap agent reports at 8 concise findings so reasoning-model JSON replies do not truncate.
 - Verify up to 10 candidate findings sequentially (`verify_with_llm`, temperature `0.0`) after deterministic `check_finding` validation and `(file, line)` deduplication.
+
+## Step 4b (2026-12-09)
+
+### 1. Files Created or Modified
+- Modified `.gitignore`: added `scripts/_*.py` so local scratch scripts are never tracked.
+- Modified `.env.example`: updated `GROQ_MODEL=openai/gpt-oss-120b` and added `GROQ_FALLBACK_MODEL=openai/gpt-oss-20b`.
+- Modified `backend/app/llm.py`: added `load_dotenv(override=True)`, removed hardcoded model defaults (requiring `GROQ_MODEL`/`GEMINI_MODEL`), added `gpt-oss` reasoning handling (`reasoning_effort: "low"` + `800`-token floor + `400` retry), empty-reply failure, full fallback chain (`GROQ_MODEL` -> `GROQ_FALLBACK_MODEL` -> `GEMINI_MODEL`), per-link masked error messages, and `last_trace`/`last_error`.
+- Modified `backend/scripts/llm_smoke.py`: prints provider, `repr(model)`, request path, reply + length, or clean category lines per failed link with non-zero exit on error/empty reply.
+- Modified `backend/app/agent.py`: uses `max_tokens=1500`, asks for <= 8 concise findings, accepts `{"findings": [...]}` reports even if `"action"` is omitted, and records masked 300-char `debug` samples on parse failure.
+- Modified `backend/app/verifier.py`: uses `max_tokens=800`, distinguishes `LLM error:` vs parse errors, and records masked 300-char `debug` samples.
+- Modified `backend/app/rules.py`: added `"in_comment"` boolean to hit dicts.
+- Modified `backend/app/pipeline.py` & `backend/scripts/run_scan.py`: stage-aware failure messages naming all failed links, `rules_only` filtering (`low` excluded with `hidden_low_note`, `" (in a comment)"` title suffix, 15-hit cap), fallback on agent JSON parse failure, and `debug` field output.
+- Modified `backend/tests/test_llm.py` & `backend/tests/test_pipeline.py`: added offline tests for all fallback paths, reasoning-model `max_tokens`/`400` retry, missing model config, key masking, `rules_only` filtering, and `debug` parse samples.
+
+### 2. Code Changes
+- `llm.py`: replaced static `DEFAULT_GROQ_MODEL`/`DEFAULT_GEMINI_MODEL` with `_build_chain()` checking env vars; updated `_send_once` with `is_gpt_oss` floor/effort/400-retry, empty-reply check, `_extract_provider_message` (trimmed 150 chars + secret scrubbing), and `last_trace`; updated `complete` to iterate the entire chain and join all link reasons on total failure.
+- `agent.py` & `verifier.py`: raised `max_tokens` to `1500` and `800`, added `debug_log` parameter, and tightened `agent.py` system prompt to <= 8 concise findings so `gpt-oss-120b` does not truncate mid-JSON.
+- `pipeline.py`: added `_format_rule_matches` (excludes `low`, counts hidden low hits, suffixes comment hits, caps at 15) and stage-specific error messages (`Stage 'agent' failed:` / `Stage 'verifier' failed:`).
+
+### 3. Design Decisions
+- Kept `agent.py` at `max_tokens=1500` and capped reported findings at 8 concise items rather than raising `max_tokens` indefinitely, preventing truncation on `gpt-oss-120b` while staying within free-tier TPM limits.
+- Treated missing `GROQ_MODEL` / `GEMINI_MODEL` as `LLMNotConfigured` instead of hardcoding model strings in code, avoiding stale 404s when provider catalogs change.
+- Accepted `{"findings": [...]}` without `"action": "report"` in `agent.py` because reasoning models occasionally omit the wrapper key when returning final findings.
+
+### 4. Assumptions
+- `backend/.env` sets `GROQ_MODEL` (and `GROQ_FALLBACK_MODEL` / `GEMINI_MODEL` as desired) and is loaded with `override=True`.
+- Groq's `gpt-oss` models support `"reasoning_effort": "low"` (with automatic retry without it if a 400 occurs).
+
+### 5. Known Limits or Shortcuts
+- Capping agent reports at 8 findings caused `OWASP/NodeGoat`'s `open-redirect` (`app/routes/index.js`) and `cookieSecret` (`config/env/all.js`) to be omitted in `full` mode because 8 `high` items filled the report first.
+- `GEMINI_MODEL` in `.env.example` is a placeholder (`gemini-2.5-flash`) that may return 404 depending on key eligibility.
+
+### 6. Commands Run and Results
+- `scripts/llm_smoke.py` (Part A, pre-fix) -> `Provider: groq`, empty `Reply:` due to `max_tokens=20` on reasoning model.
+- `pytest -v` (post-fix) -> `70 passed in 3.57s`.
+- `scripts/llm_smoke.py` (Part E, live) -> `Provider: groq`, `Model: 'openai/gpt-oss-120b'`, `Request path: /openai/v1/chat/completions`, `Reply (2 chars): ok`.
+- `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` (Part E, live #2) -> `Mode: full`, `LLM calls: 8`, `Elapsed: 25.11s`, `Counts: {'candidates': 8, 'rejected_by_checks': 1, 'rejected_by_verifier': 1, 'verified': 6, 'not_checked': 0}`.
 
 ## Step 4 (2026-12-09)
 
@@ -91,7 +130,7 @@ repo_doc/
 
 ### 3. Design Decisions
 - Used plain `httpx` in `llm.py` instead of `groq` or `google-genai` SDKs to keep dependencies minimal and retry/fallback behaviour transparent.
-- Chose `llama-3.3-70b-versatile` (Groq) and `gemini-2.5-flash` (Gemini) as defaults for strong JSON instruction adherence on free tiers, overridable via `GROQ_MODEL` and `GEMINI_MODEL`.
+- Chose `openai/gpt-oss-120b` (Groq) and `gemini-2.5-flash` (Gemini) initially in `.env.example`, overridable via `GROQ_MODEL` and `GEMINI_MODEL`.
 - Passed Gemini API key in `x-goog-api-key` header instead of `?key=` URL query parameter so keys never appear in URLs or logs.
 - Verified findings sequentially rather than in parallel to stay within free-tier RPM limits.
 
