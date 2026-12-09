@@ -57,10 +57,16 @@ def check_finding(snapshot: dict[str, str], finding: dict[str, object]) -> tuple
     # Check the cited line plus 2 lines before and after
     start_idx = max(0, line - 3)
     end_idx = min(len(lines), line + 2)
-    window_norm = [_normalize_ws(l) for l in lines[start_idx:end_idx]]
+    window_lines = lines[start_idx:end_idx]
+    if "****" in evidence_norm:
+        # Compare masked evidence against masked window lines so secret findings pass
+        window_norm = [_normalize_ws(mask_secrets(l)) for l in window_lines]
+    else:
+        window_norm = [_normalize_ws(l) for l in window_lines]
     if not any(evidence_norm in w for w in window_norm):
         return False, "evidence mismatch"
 
+    finding["evidence"] = mask_secrets(str(finding["evidence"]))
     return True, "ok"
 
 
