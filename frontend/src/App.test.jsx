@@ -124,4 +124,44 @@ describe("Repo Doctor frontend", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("2 low-severity hints hidden")).toBeInTheDocument();
   });
+
+  it("filters Report findings by severity button", async () => {
+    api.getScan.mockResolvedValueOnce({
+      id: "33333333-3333-3333-3333-333333333333",
+      status: "done",
+      cached: false,
+      report: {
+        repo: "o/r",
+        branch: "main",
+        sha: "abc1234",
+        mode: "full",
+        files_scanned: 5,
+        files_total: 10,
+        counts: { candidates: 2, verified: 2, not_checked: 0 },
+        findings: [
+          { file: "a.py", line: 1, severity: "high", title: "High issue", reason: "r1", fix: "f1", evidence: "high()" },
+          { file: "b.py", line: 2, severity: "low", title: "Low issue", reason: "r2", fix: "f2", evidence: "low()" },
+        ],
+        limitations: "Default branch only.",
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/report/333"]}>
+        <Routes>
+          <Route path="/report/:id" element={<Report />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => expect(screen.getByText("High issue")).toBeInTheDocument());
+    expect(screen.getByText("Low issue")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    expect(screen.getByText("High issue")).toBeInTheDocument();
+    expect(screen.queryByText("Low issue")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getByText("Low issue")).toBeInTheDocument();
+  });
 });
