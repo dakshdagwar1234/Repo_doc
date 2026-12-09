@@ -3,3 +3,4 @@ uvicorn[standard]
 httpx
 python-dotenv
 pytest<9
+pytest-cov
