@@ -52,14 +52,6 @@ allowed_origins = [
 
 app = FastAPI(title="Repo Doctor", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["X-Session-Id", "X-Eval-Key", "Content-Type"],
-)
-
 
 @app.middleware("http")
 async def limit_request_body(request: Request, call_next):
@@ -81,6 +73,16 @@ async def limit_request_body(request: Request, call_next):
                 content={"detail": "Request body too large."},
             )
     return await call_next(request)
+
+
+# Register CORS last so it wraps outermost and adds headers even to 413 responses
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["X-Session-Id", "X-Eval-Key", "Content-Type"],
+)
 
 
 class CreateScanRequest(BaseModel):
@@ -155,17 +157,23 @@ def _get_limits_config() -> tuple[int, int]:
 
 
 def _run_scan_background(scan_id: str, url: str, focus: str, depth: str) -> None:
+    def _safe_append_event(event: dict[str, object]) -> None:
+        try:
+            db.append_event(scan_id, event)
+        except Exception:
+            pass
+
     with _scan_semaphore:
-        db.set_status(scan_id, "running")
         executor = ThreadPoolExecutor(max_workers=1)
         try:
+            db.set_status(scan_id, "running")
             future = executor.submit(
                 run_scan,
                 url,
                 focus=focus,
                 depth=depth,
                 llm=LLMClient(),
-                on_event=lambda ev: db.append_event(scan_id, ev),
+                on_event=_safe_append_event,
             )
             report = future.result(timeout=SCAN_TIMEOUT_SECONDS)
             db.save_report(scan_id, report)
@@ -179,13 +187,19 @@ def _run_scan_background(scan_id: str, url: str, focus: str, depth: str) -> None
             executor.shutdown(wait=False, cancel_futures=True)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _require_debug_endpoints() -> None:
+    if os.getenv("ENABLE_DEBUG_ENDPOINTS", "").strip() != "1":
+        raise HTTPException(status_code=404, detail="Not found.")
+
+
 @app.get("/api/repo-check")
 def repo_check(url: str = "") -> dict[str, object]:
+    _require_debug_endpoints()
     try:
         owner, repo = parse_repo_url(url)
     except ValueError as exc:
@@ -213,6 +227,7 @@ def repo_check(url: str = "") -> dict[str, object]:
 
 @app.get("/api/scan-preview")
 def scan_preview(url: str = "", depth: str = "quick") -> dict[str, object]:
+    _require_debug_endpoints()
     try:
         owner, repo = parse_repo_url(url)
     except ValueError as exc:

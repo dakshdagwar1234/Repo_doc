@@ -20,6 +20,9 @@ MAX_TOTAL_WAIT_SECONDS = 20.0
 MIN_REASONING_MAX_TOKENS = 800
 MAX_PROVIDER_MSG_CHARS = 150
 
+# Shared module-level client reuses TLS connections without leaking per-scan sockets
+_shared_client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
+
 
 class LLMError(Exception):
     """Base exception for LLM client errors."""
@@ -110,7 +113,11 @@ class LLMClient:
         self.calls_used = 0
         self.last_trace: list[dict[str, object]] = []
         self.last_error: str | None = None
-        self._client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, transport=transport)
+        self._client = (
+            httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, transport=transport)
+            if transport is not None
+            else _shared_client
+        )
 
     @property
     def calls_left(self) -> int:
