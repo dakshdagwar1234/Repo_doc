@@ -193,3 +193,42 @@ def test_pipeline_reports_agent_tool_calls_and_dropped_findings(monkeypatch):
         {"file": "app.py", "line": 1, "reason": "bad severity"},
         {"file": "app.py", "line": 1, "reason": "duplicate"},
     ]
+
+
+def test_pipeline_report_never_contains_raw_secret(monkeypatch):
+    import json
+
+    raw_secret = "FAKEFAKEFAKEFAKEFAKEFAKEFAKE12"
+    monkeypatch.setattr(pipeline, "get_latest_commit_sha", lambda o, r: ("abc1234def", "main"))
+    monkeypatch.setattr(
+        pipeline,
+        "get_file_tree",
+        lambda o, r, sha: ([{"path": "config/env/all.js", "size": 50}], 1, False),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_and_scan",
+        lambda o, r, sha, cands: {
+            "hits": [],
+            "snapshot": {"config/env/all.js": f'cookieSecret: "{raw_secret}"\n'},
+            "snapshot_truncated": False,
+            "scanned": 1,
+            "unreadable": 0,
+            "failed": 0,
+            "skipped_timeout": 0,
+            "timed_out": False,
+        },
+    )
+    llm = FakePipelineLLM(
+        [
+            '{"action": "report", "findings": ['
+            '{"file": "config/env/all.js", "line": 1, "severity": "high", "title": "Hardcoded secret", '
+            '"reason": "Secret in config", "fix": "Use env", "evidence": "cookieSecret: \\"****(30 chars)\\""}'
+            "]}",
+            '{"verdict": "confirmed", "why": "Hardcoded cookieSecret"}',
+        ]
+    )
+    report = pipeline.run_scan("https://github.com/o/r", llm=llm)
+    assert len(report["findings"]) == 1
+    assert raw_secret not in json.dumps(report)
+    assert "****(30 chars)" in report["findings"][0]["evidence"]

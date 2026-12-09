@@ -118,3 +118,34 @@ def test_verifier_warns_about_comment_lines():
     f_code = {**f, "file": "app.js", "evidence": "eval(req.body.x)"}
     verify_with_llm(llm, snap_code, f_code)
     assert "This line is inside a comment." not in llm.last_prompt
+
+
+def test_check_finding_accepts_masked_evidence_for_secret():
+    lines = ["// header"] * 7 + ['    cookieSecret: "FAKEFAKEFAKEFAKEFAKEFAKEFAKE12",']
+    snap = {"config/env/all.js": "\n".join(lines)}
+    finding = {
+        "file": "config/env/all.js",
+        "line": 8,
+        "severity": "high",
+        "title": "Hardcoded cookieSecret",
+        "reason": "Cookie secret is hardcoded.",
+        "fix": "Use an environment variable.",
+        "evidence": 'cookieSecret: "****(30 chars)"',
+    }
+    ok, reason = check_finding(snap, finding)
+    assert ok is True, reason
+    assert "FAKEFAKE" not in finding["evidence"]
+
+    # Wrong key name in masked evidence is rejected
+    wrong_key = {**finding, "evidence": 'otherKey: "****(30 chars)"'}
+    assert check_finding(snap, wrong_key) == (False, "evidence mismatch")
+
+    # Line with no secret rejects **** evidence
+    snap_no_secret = {"app.js": "const x = 1;\n"}
+    no_secret_finding = {**finding, "file": "app.js", "line": 1, "evidence": 'const x = "****(10 chars)"'}
+    assert check_finding(snap_no_secret, no_secret_finding) == (False, "evidence mismatch")
+
+    # Unmasked evidence on non-secret line still matches raw line
+    snap_eval = {"app.js": "eval(userInput);\n"}
+    eval_finding = {**finding, "file": "app.js", "line": 1, "evidence": "eval(userInput);"}
+    assert check_finding(snap_eval, eval_finding) == (True, "ok")
