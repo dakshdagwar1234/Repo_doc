@@ -1,0 +1,96 @@
+{
+  "bugs": [
+    {
+      "id": "BUG-01",
+      "file": "app/config.py",
+      "line": 4,
+      "category": "secret",
+      "type": "hardcoded-secret-key",
+      "acceptable_lines": [4]
+    },
+    {
+      "id": "BUG-02",
+      "file": "app/config.py",
+      "line": 5,
+      "category": "secret",
+      "type": "hardcoded-db-password",
+      "acceptable_lines": [5]
+    },
+    {
+      "id": "BUG-03",
+      "file": "app/routes.py",
+      "line": 26,
+      "category": "vulnerability",
+      "type": "sql-injection",
+      "acceptable_lines": [25, 26, 27]
+    },
+    {
+      "id": "BUG-04",
+      "file": "app/routes.py",
+      "line": 36,
+      "category": "vulnerability",
+      "type": "command-injection",
+      "acceptable_lines": [35, 36, 37]
+    },
+    {
+      "id": "BUG-05",
+      "file": "app/routes.py",
+      "line": 43,
+      "category": "vulnerability",
+      "type": "unsafe-deserialization",
+      "acceptable_lines": [42, 43, 44]
+    },
+    {
+      "id": "BUG-06",
+      "file": "app/auth.py",
+      "line": 6,
+      "category": "vulnerability",
+      "type": "weak-password-hash",
+      "acceptable_lines": [5, 6]
+    },
+    {
+      "id": "BUG-07",
+      "file": "app/routes.py",
+      "line": 61,
+      "category": "vulnerability",
+      "type": "open-redirect",
+      "acceptable_lines": [60, 61]
+    },
+    {
+      "id": "BUG-08",
+      "file": "static/app.js",
+      "line": 14,
+      "category": "vulnerability",
+      "type": "eval-user-input",
+      "acceptable_lines": [13, 14]
+    },
+    {
+      "id": "BUG-09",
+      "file": "app/routes.py",
+      "line": 56,
+      "category": "vulnerability",
+      "type": "path-traversal",
+      "acceptable_lines": [55, 56]
+    }
+  ],
+  "decoys": [
+    {
+      "id": "DECOY-01",
+      "file": "app/config.py",
+      "line": 6,
+      "type": "env-secret-lookup"
+    },
+    {
+      "id": "DECOY-02",
+      "file": "app/auth.py",
+      "line": 11,
+      "type": "parameterized-sql"
+    },
+    {
+      "id": "DECOY-03",
+      "file": "app/routes.py",
+      "line": 50,
+      "type": "safe-yaml-load"
+    }
+  ]
+}
