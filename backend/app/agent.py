@@ -3,7 +3,7 @@ import re
 
 from app.llm import parse_json_reply
 from app.ranker import read_snapshot_lines
-from app.rules import SECRET_RULE_IDS, mask_secrets, split_lines
+from app.rules import SECRET_RULE_IDS, mask_secrets, path_priority, split_lines
 
 _CLOSING_TAG_RE = re.compile(r"</file_content", re.IGNORECASE)
 
@@ -114,7 +114,7 @@ def _build_seed_message(
             rid,
             items,
         ))
-    group_list.sort(key=lambda g: (g[0], g[1], g[2]))
+    group_list.sort(key=lambda g: (g[0], path_priority(g[1]), g[1], g[2]))
 
     selected_groups = []
     per_rule_counts: dict[str, int] = {}

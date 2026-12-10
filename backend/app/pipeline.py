@@ -13,7 +13,7 @@ from app.llm import (
     LLMRateLimitError,
 )
 from app.ranker import DEPTH_LIMITS, fetch_and_scan, rank_files, select_files
-from app.rules import mask_literals, mask_secrets, split_lines
+from app.rules import mask_literals, mask_secrets, path_priority, split_lines
 from app.verifier import (
     MAX_VERIFY_FINDINGS,
     check_finding,
@@ -167,6 +167,7 @@ def run_scan(
             deduped.sort(
                 key=lambda f: (
                     SEVERITY_ORDER.get(str(f.get("severity")), 9),
+                    path_priority(str(f.get("file", ""))),
                     str(f.get("file", "")),
                     int(f.get("line", 0)),  # type: ignore[arg-type]
                 )
