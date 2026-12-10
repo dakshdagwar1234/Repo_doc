@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { createScan, getExamples, getLimits } from "../api";
+import { ErrorBox, LoadingSkeleton } from "../components/StatusBox";
 
 export default function Home() {
   const navigate = useNavigate();
@@ -84,9 +85,31 @@ export default function Home() {
       <section className="hero">
         <h1>Repo Doctor</h1>
         <p className="subtitle">
-          Paste a public GitHub repository URL to run an AI-verified security scan.
+          AI-verified security review for public GitHub repositories.
         </p>
-        <p className="how-it-works">Scan · Verify · Fix</p>
+        <div className="steps-row" aria-label="How it works">
+          <span className="step-chip">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            Scan
+          </span>
+          <span className="step-chip">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <path d="M12 2l7 4v6c0 5-3.5 9.5-7 10-3.5-.5-7-5-7-10V6l7-4z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+            Verify
+          </span>
+          <span className="step-chip">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <polyline points="16 18 22 12 16 6" />
+              <polyline points="8 6 2 12 8 18" />
+            </svg>
+            Fix
+          </span>
+        </div>
       </section>
 
       <section className="card">
@@ -101,6 +124,9 @@ export default function Home() {
               placeholder="https://github.com/owner/repo"
               required
             />
+            <p className="helper-text">
+              Public GitHub repos only. Default branch is scanned.
+            </p>
           </div>
 
           <div className="form-row">
@@ -136,11 +162,7 @@ export default function Home() {
             </div>
           </div>
 
-          {validationError && (
-            <p className="alert alert-error" role="alert">
-              {validationError}
-            </p>
-          )}
+          {validationError && <ErrorBox message={validationError} />}
 
           {slowNotice && (
             <p className="alert alert-info">
@@ -155,13 +177,15 @@ export default function Home() {
                 <p className="muted">Limits reset at: {resetLocal}</p>
               )}
               {submitError.isNetwork && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={handleSubmit}
-                >
-                  Retry
-                </button>
+                <div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleSubmit}
+                  >
+                    Retry
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -191,13 +215,13 @@ export default function Home() {
       <section className={highlightExamples ? "examples-section highlighted" : "examples-section"}>
         <h2>Try an example</h2>
         {loadingMeta ? (
-          <div className="card skeleton" aria-busy="true" aria-label="Loading examples">
-            <div className="skeleton-line medium" />
-            <div className="skeleton-line short" />
+          <div className="card">
+            <LoadingSkeleton label="Loading examples" />
           </div>
         ) : examples.length === 0 ? (
           <div className="empty-card">
-            No pre-seeded examples available yet. Paste any public GitHub URL above to start a scan.
+            <strong>No pre-seeded examples yet</strong>
+            Paste any public GitHub URL above to run a live scan.
           </div>
         ) : (
           <div className="card-grid">
@@ -210,6 +234,18 @@ export default function Home() {
                   </span>
                   <span className="badge">{ex.verified_count} verified</span>
                 </div>
+                {ex.severity_counts && (
+                  <div className="mini-severities">
+                    {["high", "medium", "low"].map(
+                      (sev) =>
+                        ex.severity_counts[sev] > 0 && (
+                          <span key={sev} className={`severity-badge sev-${sev}`}>
+                            {sev} {ex.severity_counts[sev]}
+                          </span>
+                        )
+                    )}
+                  </div>
+                )}
               </Link>
             ))}
           </div>

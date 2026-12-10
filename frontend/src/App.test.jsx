@@ -157,11 +157,58 @@ describe("Repo Doctor frontend", () => {
     await waitFor(() => expect(screen.getByText("High issue")).toBeInTheDocument());
     expect(screen.getByText("Low issue")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    expect(screen.getByRole("button", { name: "All 2" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "High 1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Medium 0" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Low 1" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^High\b/i }));
     expect(screen.getByText("High issue")).toBeInTheDocument();
     expect(screen.queryByText("Low issue")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    fireEvent.click(screen.getByRole("button", { name: /^All\b/i }));
     expect(screen.getByText("Low issue")).toBeInTheDocument();
+  });
+
+  it("shows calm empty state when Report has zero verified findings", async () => {
+    api.getScan.mockResolvedValueOnce({
+      id: "44444444-4444-4444-4444-444444444444",
+      status: "done",
+      cached: false,
+      report: {
+        repo: "o/clean",
+        branch: "main",
+        sha: "def5678",
+        mode: "full",
+        files_scanned: 4,
+        files_total: 4,
+        files_reviewed_by_ai: 4,
+        counts: { candidates: 0, verified: 0, not_checked: 0 },
+        findings: [],
+        limitations: "Default branch only.",
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/report/444"]}>
+        <Routes>
+          <Route path="/report/:id" element={<Report />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("No verified issues in the files reviewed")).toBeInTheDocument();
+    expect(screen.getByText(/AI reviewed 4 file\(s\)\./i)).toBeInTheDocument();
+  });
+
+  it("shows limits pill from /api/limits values on Home", async () => {
+    render(
+      <MemoryRouter>
+        <Home />
+      </MemoryRouter>
+    );
+
+    const pill = await screen.findByText(/Scans left today:/i);
+    expect(pill).toHaveTextContent("Scans left today: 10 · Global: 20");
   });
 });

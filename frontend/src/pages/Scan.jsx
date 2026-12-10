@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { getScan } from "../api";
+import { ErrorBox, LoadingSkeleton } from "../components/StatusBox";
 
 const POLL_INTERVAL_MS = 2000;
 const MAX_POLL_MS = 6 * 60 * 1000;
@@ -84,9 +85,11 @@ export default function Scan() {
         <div className="card">
           <h1>Scan not found</h1>
           <p className="muted">This scan ID does not exist or has expired.</p>
-          <Link to="/" className="btn-primary">
-            Back to Home
-          </Link>
+          <div className="actions-row">
+            <Link to="/" className="btn-primary">
+              Back to Home
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -120,45 +123,38 @@ export default function Scan() {
         )}
 
         {error && (
-          <div className="alert alert-error" role="alert">
-            <p>{error.message}</p>
-            {error.isNetwork && (
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => setRetryTick((t) => t + 1)}
-              >
-                Retry
-              </button>
-            )}
-          </div>
+          <ErrorBox
+            message={error.message}
+            canRetry={error.isNetwork}
+            onRetry={() => setRetryTick((t) => t + 1)}
+          />
         )}
 
         {timedOutClient && (
           <div className="alert alert-error" role="alert">
             <p>Polling stopped after 6 minutes. Check History or try scanning again.</p>
-            <Link to="/" className="btn-secondary">
-              Back to Home
-            </Link>
+            <div>
+              <Link to="/" className="btn-secondary">
+                Back to Home
+              </Link>
+            </div>
           </div>
         )}
 
         {scan?.status === "failed" && (
           <div className="alert alert-error" role="alert">
             <p>{scan.error || "Scan failed."}</p>
-            <Link to="/" className="btn-primary">
-              Try again
-            </Link>
+            <div>
+              <Link to="/" className="btn-primary">
+                Try again
+              </Link>
+            </div>
           </div>
         )}
 
         <h2>Live Trace</h2>
         {!scan ? (
-          <div className="skeleton" aria-busy="true" aria-label="Connecting to scan status">
-            <div className="skeleton-line medium" />
-            <div className="skeleton-line short" />
-            <div className="skeleton-line medium" />
-          </div>
+          <LoadingSkeleton label="Connecting to scan status" />
         ) : scan.events.length === 0 ? (
           <p className="muted">Waiting in queue...</p>
         ) : (
@@ -176,6 +172,8 @@ export default function Scan() {
             })}
           </ul>
         )}
+
+        <p className="helper-text">Free-tier AI can take up to a minute</p>
       </div>
     </div>
   );

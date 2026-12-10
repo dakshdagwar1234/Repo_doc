@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { getScan } from "../api";
+import { ErrorBox, LoadingCard } from "../components/StatusBox";
 
 const SEVERITY_ORDER = { high: 0, medium: 1, low: 2 };
 
@@ -11,6 +12,7 @@ export default function Report() {
   const [error, setError] = useState(null);
   const [slowNotice, setSlowNotice] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedPathKey, setCopiedPathKey] = useState(null);
   const [severityFilter, setSeverityFilter] = useState("all");
 
   async function loadReport() {
@@ -44,21 +46,18 @@ export default function Report() {
     }
   }
 
+  async function handleCopyPath(locationText, key) {
+    try {
+      await navigator.clipboard.writeText(locationText);
+      setCopiedPathKey(key);
+      setTimeout(() => setCopiedPathKey(null), 1500);
+    } catch {
+      setCopiedPathKey(null);
+    }
+  }
+
   if (loading) {
-    return (
-      <div className="page">
-        <div className="card skeleton" aria-busy="true" aria-label="Loading report">
-          <div className="skeleton-line medium" />
-          <div className="skeleton-line short" />
-          <div className="skeleton-line medium" />
-          {slowNotice && (
-            <p className="alert alert-info">
-              The server may take up to a minute to wake up.
-            </p>
-          )}
-        </div>
-      </div>
-    );
+    return <LoadingCard label="Loading report" slowNotice={slowNotice} />;
   }
 
   if (error) {
@@ -66,13 +65,12 @@ export default function Report() {
       <div className="page">
         <div className="card">
           <h1>{error.status === 404 ? "Report not found" : "Error loading report"}</h1>
-          <p className="alert alert-error">{error.message}</p>
+          <ErrorBox
+            message={error.message}
+            canRetry={error.isNetwork}
+            onRetry={loadReport}
+          />
           <div className="actions-row">
-            {error.isNetwork && (
-              <button type="button" className="btn-secondary" onClick={loadReport}>
-                Retry
-              </button>
-            )}
             <Link to="/" className="btn-primary">
               Back to Home
             </Link>
@@ -88,9 +86,11 @@ export default function Report() {
         <div className="card">
           <h1>Scan still in progress</h1>
           <p className="muted">Status: {scan.status}</p>
-          <Link to={`/scan/${id}`} className="btn-primary">
-            View live progress
-          </Link>
+          <div className="actions-row">
+            <Link to={`/scan/${id}`} className="btn-primary">
+              View live progress
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -101,10 +101,12 @@ export default function Report() {
       <div className="page">
         <div className="card">
           <h1>Scan failed</h1>
-          <p className="alert alert-error">{scan.error || "No report available."}</p>
-          <Link to="/" className="btn-primary">
-            Try again
-          </Link>
+          <ErrorBox message={scan.error || "No report available."} />
+          <div className="actions-row">
+            <Link to="/" className="btn-primary">
+              Try again
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -116,6 +118,14 @@ export default function Report() {
     (a, b) =>
       (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9)
   );
+
+  const sevCounts = { high: 0, medium: 0, low: 0 };
+  for (const item of sortedFindings) {
+    if (sevCounts[item.severity] !== undefined) {
+      sevCounts[item.severity] += 1;
+    }
+  }
+
   const visibleFindings =
     severityFilter === "all"
       ? sortedFindings
@@ -207,13 +217,18 @@ export default function Report() {
                     {m.severity}
                   </span>
                   <h3>{m.title}</h3>
-                  <code className="location">
-                    {m.file}:{m.line}
-                  </code>
+                  <div className="location-wrap">
+                    <code className="location">
+                      {m.file}:{m.line}
+                    </code>
+                  </div>
                 </div>
-                <pre className="code-block">
-                  <code>{m.snippet}</code>
-                </pre>
+                <div className="code-wrap">
+                  <div className="code-header">Evidence</div>
+                  <pre className="code-block">
+                    <code>{m.snippet}</code>
+                  </pre>
+                </div>
               </article>
             ))}
           </div>
@@ -225,50 +240,77 @@ export default function Report() {
           <div className="findings-header">
             <h2>Verified Findings ({visibleFindings.length})</h2>
             {sortedFindings.length > 0 && (
-              <div className="filter-row" role="group" aria-label="Filter by severity">
-                {["all", "high", "medium", "low"].map((sev) => (
+              <div className="segmented-control" role="group" aria-label="Filter by severity">
+                {[
+                  { key: "all", label: "All", count: sortedFindings.length },
+                  { key: "high", label: "High", count: sevCounts.high },
+                  { key: "medium", label: "Medium", count: sevCounts.medium },
+                  { key: "low", label: "Low", count: sevCounts.low },
+                ].map((opt) => (
                   <button
-                    key={sev}
+                    key={opt.key}
                     type="button"
-                    className={severityFilter === sev ? "filter-btn active" : "filter-btn"}
-                    onClick={() => setSeverityFilter(sev)}
+                    className={severityFilter === opt.key ? "filter-btn active" : "filter-btn"}
+                    onClick={() => setSeverityFilter(opt.key)}
                   >
-                    {sev.charAt(0).toUpperCase() + sev.slice(1)}
+                    {opt.label} {opt.count}
                   </button>
                 ))}
               </div>
             )}
           </div>
           {visibleFindings.length === 0 ? (
-            <div className="card">
-              <p className="muted">No verified security vulnerabilities found.</p>
+            <div className="empty-card">
+              {sortedFindings.length === 0 ? (
+                <>
+                  <strong>No verified issues in the files reviewed</strong>
+                  <span>
+                    AI reviewed {report.files_reviewed_by_ai ?? 0} file(s).
+                  </span>
+                </>
+              ) : (
+                <span>No {severityFilter} severity findings in this report.</span>
+              )}
             </div>
           ) : (
             <div className="findings-list">
-              {visibleFindings.map((f, idx) => (
-                <article key={idx} className={`card finding-card border-${f.severity}`}>
-                  <div className="finding-head">
-                    <span className={`severity-badge sev-${f.severity}`}>
-                      {f.severity}
-                    </span>
-                    <h3>{f.title}</h3>
-                    <code className="location">
-                      {f.file}:{f.line}
-                    </code>
-                  </div>
+              {visibleFindings.map((f, idx) => {
+                const loc = `${f.file}:${f.line}`;
+                return (
+                  <article key={idx} className={`card finding-card border-${f.severity}`}>
+                    <div className="finding-head">
+                      <span className={`severity-badge sev-${f.severity}`}>
+                        {f.severity}
+                      </span>
+                      <h3>{f.title}</h3>
+                      <div className="location-wrap">
+                        <code className="location">{loc}</code>
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => handleCopyPath(loc, idx)}
+                        >
+                          {copiedPathKey === idx ? "Copied" : "Copy path"}
+                        </button>
+                      </div>
+                    </div>
 
-                  <pre className="code-block">
-                    <code>{f.evidence}</code>
-                  </pre>
+                    <div className="code-wrap">
+                      <div className="code-header">Evidence</div>
+                      <pre className="code-block">
+                        <code>{f.evidence}</code>
+                      </pre>
+                    </div>
 
-                  <p className="finding-reason">{f.reason}</p>
+                    <p className="finding-reason">{f.reason}</p>
 
-                  <div className="fix-block">
-                    <strong>Suggested fix:</strong>
-                    <p>{f.fix}</p>
-                  </div>
-                </article>
-              ))}
+                    <div className="fix-block">
+                      <strong>Suggested fix</strong>
+                      <p>{f.fix}</p>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>

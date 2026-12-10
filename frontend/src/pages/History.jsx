@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { getHistory } from "../api";
+import { ErrorBox, LoadingSkeleton } from "../components/StatusBox";
 
 export default function History() {
   const [items, setItems] = useState([]);
@@ -37,33 +38,21 @@ export default function History() {
           <p className="muted">History is tied to this browser.</p>
         </div>
 
-        {loading && (
-          <div className="skeleton" aria-busy="true" aria-label="Loading history">
-            <div className="skeleton-line medium" />
-            <div className="skeleton-line short" />
-            {slowNotice && (
-              <p className="alert alert-info">
-                The server may take up to a minute to wake up.
-              </p>
-            )}
-          </div>
-        )}
+        {loading && <LoadingSkeleton label="Loading history" slowNotice={slowNotice} />}
 
         {error && (
-          <div className="alert alert-error" role="alert">
-            <p>{error.message}</p>
-            {error.isNetwork && (
-              <button type="button" className="btn-secondary" onClick={loadHistory}>
-                Retry
-              </button>
-            )}
-          </div>
+          <ErrorBox
+            message={error.message}
+            canRetry={error.isNetwork}
+            onRetry={loadHistory}
+          />
         )}
 
         {!loading && !error && items.length === 0 && (
-          <p className="muted">
-            No scans yet in this browser. <Link to="/">Run your first scan</Link>.
-          </p>
+          <div className="empty-card">
+            <strong>No scans yet in this browser</strong>
+            <Link to="/">Run your first scan</Link> to see it listed here.
+          </div>
         )}
 
         {!loading && !error && items.length > 0 && (
