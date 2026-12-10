@@ -45,6 +45,7 @@ repo_doc/
         ├── test_regressions.py
         ├── test_rules.py
         ├── test_scans_api.py
+        ├── test_step5d.py
         └── test_verifier.py
 └── frontend/
     ├── .env.example
@@ -69,14 +70,15 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 5c complete: improved scan accuracy on Flask apps (two-tier `hardcoded-secret` + subscript/attribute/spaced forms + UI label exclusion, `mask_literals` for secret report evidence, `jwt-signature-not-verified` separated from `tls-verification-disabled`, assignment-level `sql-string-formatting` and `render-template-string` rules, low-severity hints excluded from agent seed, shared `is_test_path` dropping non-secret test-file findings, `category` + `focus` filtering, verifier `corrected_title`/`corrected_severity`, and `SCANNER_VERSION = "2"` cache invalidation).
-- Backend: **105 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is not set) in `4.01s`; timing proof on 900-char lines passed (`0.0215s`, `0.0238s`).
-- Live proof on `we45/Vulnerable-Flask-App` (`standard`): `all` found `7` verified issues (`11.14s`), `secrets` found `1` verified issue (`5.19s`), with zero raw secret values in reports.
-- Frontend: `4 passed` Vitest tests (`App.test.jsx`) and `npm run build` succeeded (`dist/` built in `1.71s`). Browser visual check could not run because Chrome DevTools (`DevToolsActivePort`) was unavailable.
+- Step 5d complete: fixed client IP extraction behind Render proxies (`_get_client_ip`), added gated `GET /api/debug/ip`, added single same-model retry on empty LLM replies and a `2500`-token floor for `gpt-oss` agent calls (`>= 1500`), preserved key names in `mask_literals`, merged identical findings across files (`also in: ...`), tracked `files_reviewed_by_ai` (`0` for `rules_only`), updated the frontend `"Files scanned"` tile (`Rules: X of Y` + `AI reviewed: N`), and bumped `SCANNER_VERSION = "3"`.
+- Backend: **110 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `7.48s`.
+- Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
+- Live proof: `/api/debug/ip` returned `{"xff":"203.0.113.7, 10.24.225.13","chosen":"203.0.113.7","client_host":"10.24.225.13","hops":1}`; `OWASP/NodeGoat` (`all`, `quick`) verified `6` findings (`15.17s`), merged `a2.html` + `a3.html`, and kept key name `secret: "****(6 chars)"` visible.
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
 - `GET /api/repo-check?url=...` — validates repo URL and previews first 10 filtered paths
+- `GET /api/debug/ip` — gated by `ENABLE_DEBUG_ENDPOINTS=1`, returns `xff`, `chosen`, `client_host`, and `hops`
 - `GET /api/scan-preview?url=...&depth=quick|standard` — synchronous rule scan + file ranking preview
 - `POST /api/scans` — validates `X-Session-Id` + body (`<= 2 KB`), checks cache (`200`), checks per-IP/global limits (`429`), queues background scan (`202`)
 - `GET /api/scans/{id}` — shareable scan status, live `events`, and `report` when done (never returns `session_id`)
@@ -116,7 +118,41 @@ repo_doc/
 - Verify up to `12` findings in `verifier.py` (`MAX_VERIFY_FINDINGS = 12`).
 - Use plain React 18 + `react-router-dom` + one `styles.css` (no TypeScript, no UI/state library) with `api.js` as the single `fetch` wrapper and `session.js` storing a `crypto.randomUUID()` session id in `localStorage` with an in-memory fallback.
 - Share `is_test_path` from `rules.py` between `ranker.py` and `verifier.py` so non-secret findings in test files are rejected while secret findings remain allowed.
-- Version cached scan reports with `SCANNER_VERSION = "2"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
+- Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
+
+## Step 5d (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/main.py`: updated `_get_client_ip` with `_is_internal_or_unusable_ip` (`ipaddress` filtering of RFC 1918/loopback/link-local/CGNAT/unparseable entries from the right while preserving RFC 5737/3849 test IPs), and added gated `GET /api/debug/ip`.
+- Modified `backend/app/llm.py`: added one same-model retry (`empty_reply`, max 1s sleep) in `_call_link_with_retry`, and raised `gpt-oss` `max_tokens` floor to `2500` when caller requests `>= 1500` (`800` floor preserved for verifier).
+- Modified `backend/app/rules.py`: updated `mask_literals` to preserve subscript/dict key names (followed by `]` or `:`).
+- Modified `backend/app/agent.py` & `backend/app/pipeline.py`: tracked `files_reviewed_by_ai` (seed context files + `read_file` calls, `0` in `rules_only`), merged identical findings across files (`also in: ...`, max 5 paths), and bumped `SCANNER_VERSION = "3"`.
+- Modified `frontend/src/pages/Report.jsx` & `frontend/src/styles.css`: updated `"Files scanned"` tile to show `Rules: X of Y` and `AI reviewed: N` (defaulting missing to `0`).
+- Created `backend/tests/test_step5d.py`; updated `backend/tests/test_accuracy.py` and `backend/tests/test_hardening.py` for `SCANNER_VERSION = "3"`.
+
+### 2. Code Changes
+- `main.py`: added `_INTERNAL_IP_NETS`, `_is_internal_or_unusable_ip`, updated `_get_client_ip`, and added `debug_ip`.
+- `llm.py`: raised `effective_max` floor to `2500` for `gpt-oss` when `max_tokens >= 1500`; flagged empty replies with `err.empty_reply = True` and retried once per link before fallback.
+- `rules.py`: checked `line[match.end():].lstrip().startswith(("]", ":"))` in `mask_literals` to keep key names readable.
+- `agent.py` & `pipeline.py`: collected `reviewed_files` across `_build_seed_message` and `read_file` into `stats_out["files_reviewed"]`, merged identical `(title, stripped_line)` findings across files, set `files_reviewed_by_ai`, and bumped `SCANNER_VERSION` to `"3"`.
+- `Report.jsx` & `styles.css`: added `Rules: X of Y` and `.stat-sub` `AI reviewed: N`.
+
+### 3. Design Decisions
+- Used explicit `_INTERNAL_IP_NETS` + `is_loopback`/`is_link_local` in `_is_internal_or_unusable_ip` instead of `addr.is_private` alone: Python 3.10's `is_private` marks RFC 5737/3849 documentation IPs (`203.0.113.7`, `2001:db8::1`) as private, which would drop them.
+- Merged identical findings in `pipeline.py` right before `MAX_VERIFY_FINDINGS` instead of after verification: saves verifier LLM calls while keeping `candidates == rejected_by_checks + rejected_by_verifier + verified + not_checked`.
+
+### 4. Assumptions
+- `TRUSTED_PROXY_HOPS` counts non-internal public hops from the right of `X-Forwarded-For`.
+
+### 5. Known Limits or Shortcuts
+- `files_reviewed_by_ai` counts distinct files whose `<file_content>` appeared in the seed or was fetched via `read_file`; `search_code` snippets alone do not add to the count.
+
+### 6. Commands Run and Results
+- Pre-fix `pytest tests/test_step5d.py -v` -> `5 failed` in `4.26s`.
+- Post-fix `pytest -v` -> `110 passed, 1 skipped` in `7.48s`.
+- Post-fix `npm test; npm run build` (in `frontend/`) -> `4 passed (4)` in `14.25s`; `dist/` built in `1.78s`.
+- Live `/api/debug/ip` with `ENABLE_DEBUG_ENDPOINTS=1` and `X-Forwarded-For: 203.0.113.7, 10.24.225.13` -> `{"xff":"203.0.113.7, 10.24.225.13","chosen":"203.0.113.7","client_host":"10.24.225.13","hops":1}`.
+- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` -> `mode: full`, `verified: 6`, `dropped_findings: [{'file': 'app/views/tutorial/a3.html', 'line': 176, 'reason': 'duplicate'}]`, `llm_calls: 8`, `15.17s`.
 
 ## Step 5c (2026-12-10)
 
