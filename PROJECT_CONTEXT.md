@@ -46,6 +46,7 @@ repo_doc/
         ├── test_rules.py
         ├── test_scans_api.py
         ├── test_step5d.py
+        ├── test_step5e.py
         └── test_verifier.py
 └── frontend/
     ├── .env.example
@@ -70,10 +71,10 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 5d complete: fixed client IP extraction behind Render proxies (`_get_client_ip`), added gated `GET /api/debug/ip`, added single same-model retry on empty LLM replies and a `2500`-token floor for `gpt-oss` agent calls (`>= 1500`), preserved key names in `mask_literals`, merged identical findings across files (`also in: ...`), tracked `files_reviewed_by_ai` (`0` for `rules_only`), updated the frontend `"Files scanned"` tile (`Rules: X of Y` + `AI reviewed: N`), and bumped `SCANNER_VERSION = "3"`.
-- Backend: **110 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `7.48s`.
+- Step 5e complete: added `path_priority` in `rules.py` to sort config and non-doc source paths before `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths in both the agent seed (`agent.py`) and cross-file finding merge (`pipeline.py`), and updated `unsafe-html` to ignore static `document.write("<script ...>")` literals with no variables or concatenation.
+- Backend: **113 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.15s`.
 - Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
-- Live proof: `/api/debug/ip` returned `{"xff":"203.0.113.7, 10.24.225.13","chosen":"203.0.113.7","client_host":"10.24.225.13","hops":1}`; `OWASP/NodeGoat` (`all`, `quick`) verified `6` findings (`15.17s`), merged `a2.html` + `a3.html`, and kept key name `secret: "****(6 chars)"` visible.
+- Live proof on `OWASP/NodeGoat` (`all`, `quick`) x2: both runs verified `7` findings (`15.28s` and `19.19s`) including `config/env/all.js:8` (`cookieSecret: "****(30 chars)"`), `config/env/development.js:6` (`zapApiKey: "****(26 chars)"`), and `config/env/test.js:6` (`zapApiKey: "****(26 chars)"`), with `0` dropped checks.
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -119,6 +120,34 @@ repo_doc/
 - Use plain React 18 + `react-router-dom` + one `styles.css` (no TypeScript, no UI/state library) with `api.js` as the single `fetch` wrapper and `session.js` storing a `crypto.randomUUID()` session id in `localStorage` with an in-memory fallback.
 - Share `is_test_path` from `rules.py` between `ranker.py` and `verifier.py` so non-secret findings in test files are rejected while secret findings remain allowed.
 - Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
+- Share `path_priority` from `rules.py` between `agent.py` (seed ordering) and `pipeline.py` (merge representative ordering) so config files (`0`) and source files (`1`) outrank `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths (`3`).
+
+## Step 5e (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/rules.py`: added `path_priority(path)` ranking helper and `_STATIC_DOC_WRITE_RE` guard skipping static string-literal `document.write(...)` calls in `unsafe-html`.
+- Modified `backend/app/agent.py` & `backend/app/pipeline.py`: sorted `group_list` in `_build_seed_message` and `deduped` before merging in `run_scan` using `path_priority`.
+- Created `backend/tests/test_step5e.py`: reproduction/regression tests for config-first seed ordering, highest-priority merge representative, and static `document.write` exclusion.
+
+### 2. Code Changes
+- `rules.py`: added `path_priority(path)` (`0` config, `1` source code, `2` other non-doc, `3` `.html`/`.md`/`docs/`/`views/`/`tutorial/`) and skipped `unsafe-html` when matching `_STATIC_DOC_WRITE_RE` without `.innerHTML`/`dangerouslySetInnerHTML`.
+- `agent.py`: updated `group_list.sort` key to `(severity, path_priority(path), path, line)`.
+- `pipeline.py`: updated `deduped.sort` key to `(severity, path_priority(file), file, line)` so the merge step always keeps the highest-priority path as the representative.
+
+### 3. Design Decisions
+- Put `path_priority` in `rules.py` and sorted `deduped` before the single-pass merge loop instead of comparing priorities mid-loop: keeps both seed and merge ordering driven by one deterministic helper with zero extra imports.
+
+### 4. Assumptions
+- Paths under `docs/`, `views/`, `tutorial/`, or ending in `.html`/`.md` are lower-priority demonstration/template files compared to `config/` or source code.
+
+### 5. Known Limits or Shortcuts
+- `_STATIC_DOC_WRITE_RE` checks a single line; multiline `document.write(...)` arguments are still evaluated by line.
+
+### 6. Commands Run and Results
+- Pre-fix `pytest tests/test_step5e.py -v` -> `3 failed` in `0.44s`.
+- Post-fix `pytest -v` -> `113 passed, 1 skipped` in `5.15s`.
+- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` (run 1) -> `mode: full`, `verified: 7`, `dropped_findings: []`, `llm_calls: 9`, `15.28s` (`config/env/all.js:8` `cookieSecret`, `config/env/development.js:6` `zapApiKey`, `config/env/test.js:6` `zapApiKey`).
+- Live `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` (run 2) -> `mode: full`, `verified: 7`, `dropped_findings: []`, `llm_calls: 9`, `19.19s` (same 7 findings).
 
 ## Step 5d (2026-12-10)
 
