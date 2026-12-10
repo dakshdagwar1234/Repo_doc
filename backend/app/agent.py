@@ -26,14 +26,15 @@ Only report security issues you can point to in code you actually read.
 "evidence" must be the exact source line copied from the file.
 Secret values are shown masked like ****(30 chars). Copy the line exactly as shown, masked value included.
 If you are unsure, do not report it.
-Severity must be "high", "medium", or "low". Keep "reason" and "fix" short (1 sentence each).
+Severity must be "high", "medium", or "low". Category must be "secret" or "vulnerability". Keep "reason" and "fix" short (1 sentence each).
+Respect the scan focus: "secrets" = only hardcoded credentials, keys, or tokens; "security" = everything except secrets; "all" = both.
 When reporting, include at most 10 findings, one per (file, rule); if the same rule hits extra lines in that file, mention those extra lines in "reason" instead of adding separate findings.
 
 Reply with ONE JSON object only, using one of these actions:
 - {"action": "list_files"}
 - {"action": "read_file", "path": "path/to/file", "start": 1, "end": 100}
 - {"action": "search_code", "text": "literal substring"}
-- {"action": "report", "findings": [{"file": "...", "line": 1, "severity": "high", "title": "...", "reason": "...", "fix": "...", "evidence": "..."}]}
+- {"action": "report", "findings": [{"file": "...", "line": 1, "severity": "high", "category": "vulnerability", "title": "...", "reason": "...", "fix": "...", "evidence": "..."}]}
 """
 
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -79,11 +80,14 @@ def _build_seed_message(
     rule_hits: list[dict[str, object]],
     focus: str,
 ) -> str:
-    # Skip comment-only hits unless they are secret rules
+    # Skip low-severity hints and non-secret comment-only hits in the agent seed
     filtered_hits = []
     for h in rule_hits:
         rid = str(h.get("rule_id", ""))
+        sev = str(h.get("severity", "")).lower()
         is_secret = rid in SECRET_RULE_IDS
+        if sev == "low":
+            continue
         if focus == "secrets" and not is_secret:
             continue
         if focus == "security" and is_secret:

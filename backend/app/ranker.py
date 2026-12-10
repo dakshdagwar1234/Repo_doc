@@ -4,7 +4,7 @@ import re
 import time
 
 from app.github import GitHubError, RateLimitError, get_file_text
-from app.rules import CODE_EXTENSIONS, scan_text, split_lines
+from app.rules import CODE_EXTENSIONS, TEST_DIRS, is_test_path as _is_test_path, scan_text, split_lines
 
 SEVERITY_WEIGHTS = {
     "high": 5,
@@ -46,7 +46,6 @@ HIGH_VALUE_KEYWORDS = {
 }
 
 ENTRY_FILENAMES = {"main", "app", "server", "index"}
-TEST_DIRS = {"test", "tests", "spec", "fixtures", "mocks", "__tests__"}
 PENALTY_DIRS = TEST_DIRS | {"example", "examples", "docs", "doc"}
 
 DEPTH_LIMITS = {
@@ -67,21 +66,6 @@ def _is_security_config_file(filename: str) -> bool:
         or filename.startswith("docker-compose")
         or filename.endswith((".pem", ".key"))
         or filename in {".npmrc", ".pypirc"}
-    )
-
-
-def _is_test_path(path: str) -> bool:
-    parts = path.lower().split("/")
-    filename = parts[-1]
-    stem, _ = os.path.splitext(filename)
-    if any(part in TEST_DIRS for part in parts[:-1]):
-        return True
-    return (
-        filename == "conftest.py"
-        or stem.startswith("test_")
-        or stem.endswith("_test")
-        or ".test." in filename
-        or ".spec." in filename
     )
 
 
