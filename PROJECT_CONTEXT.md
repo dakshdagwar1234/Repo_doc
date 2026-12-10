@@ -42,6 +42,7 @@ repo_doc/
         ├── test_eval_score.py
         ├── test_github.py
         ├── test_hardening.py
+        ├── test_limits.py
         ├── test_llm.py
         ├── test_main.py
         ├── test_pipeline.py
@@ -67,7 +68,8 @@ repo_doc/
         ├── styles.css
         ├── testSetup.js
         ├── components/
-        │   └── Layout.jsx
+        │   ├── Layout.jsx
+        │   └── StatusBox.jsx
         └── pages/
             ├── History.jsx
             ├── Home.jsx
@@ -92,9 +94,9 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 8b (eval results) complete: filled `eval/README.md` `Results` section directly from `eval/results/*.json` (`9` planted, `8` found = `88.9%` recall, `8` verified = `100.0%` precision, `0` false alarms, `0` decoy hits, `9` LLM calls, `BUG-09` missed due to `send_file` vs camelCase `path-from-request`, honest caveats). Zero code, test, or ground-truth changes.
-- Backend: **127 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.21s`.
-- Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
+- Step 9 (limits and UI polish) complete: raised default daily scan limits to `MAX_SCANS_PER_IP_PER_DAY=20` and `MAX_SCANS_PER_DAY=50` with `get_limits()` clamping (`global >= per-IP`), capped `scans_left_today_for_you` by global remaining scans, and polished the React UI styling, typography, spacing, and components (`StatusBox.jsx`, segmented severity filter with counts, `Copy path` on findings, calm zero-findings empty state, shared error/skeleton states, `404` page, GitHub repo link in footer). Zero scanner changes (`rules.py`, `agent.py`, `verifier.py`, `pipeline.py`, `llm.py`) and zero new npm dependencies.
+- Backend: **129 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `7.24s`.
+- Frontend: **6 passed** Vitest tests (`App.test.jsx`) in `11.58s`, and `npm run build` succeeded (`dist/` built in `1.32s`).
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -142,6 +144,39 @@ repo_doc/
 - Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
 - Share `path_priority` from `rules.py` between `agent.py` (seed ordering) and `pipeline.py` (merge representative ordering) so config files (`0`) and source files (`1`) outrank `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths (`3`).
 - Seed the first 80 lines of the top 3 ranked files directly when there are zero rule hits, forbid built-in tool calls, cap `gpt-oss` tool loops at 4 steps, and skip Gemini fallback unless `GEMINI_VERIFIED=1`.
+- Enforce `global >= per-IP` in `main.get_limits()` (falling back to defaults `(20, 50)` for non-integer/zero/negative env values and clamping `per_ip` down with a warning when needed), and return `scans_left_today_for_you = min(ip_left, global_left)`.
+
+## Step 9 (limits and UI polish) (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/main.py`: added `DEFAULT_PER_IP_LIMIT = 20`, `DEFAULT_GLOBAL_LIMIT = 50`, `_parse_positive_limit`, and `get_limits()`; updated `create_scan_endpoint` and `get_limits_endpoint` to use `get_limits()` and compute `scans_left_today_for_you = min(ip_left, global_left)`.
+- Modified `.env.example`: updated defaults to `MAX_SCANS_PER_IP_PER_DAY=20` and `MAX_SCANS_PER_DAY=50`.
+- Created `backend/tests/test_limits.py`: offline unit + FastAPI TestClient regression tests for default `(20, 50)` limits, invalid/zero/negative env fallback, `per_ip > global` clamping + warning log, `scans_left_today_for_you` capping, and `429` when global limit is reached (including with `EVAL_KEY`).
+- Created `frontend/src/components/StatusBox.jsx`: shared `LoadingSkeleton`, `LoadingCard`, and `ErrorBox` components.
+- Modified `frontend/src/styles.css`, `frontend/src/components/Layout.jsx`, `frontend/src/App.jsx`, `frontend/src/pages/Home.jsx`, `frontend/src/pages/Scan.jsx`, `frontend/src/pages/Report.jsx`, `frontend/src/pages/History.jsx`: CSS design polish (8px spacing scale, `70ch` readable prose width, `tabular-nums`, sticky blurred header, light/dark CSS variables, reduced motion, 360px responsive safety), Home 3-step row + helper text + API-only limits pill + optional severity mini-counts, Scan timeline + wait hint, Report segmented filter with counts + `Copy path` + `Evidence` code header + zero-findings empty state, History shared empty/loading/error UI, footer repo link, and `404` page.
+- Modified `frontend/src/App.test.jsx`: updated severity filter button assertions for counts (`All 2`, `High 1`, `Medium 0`, `Low 1`) and added tests for zero-findings empty state (`"No verified issues in the files reviewed"` + `"AI reviewed 4 file(s)."`) and Home limits pill (`10` and `20`).
+
+### 2. Code Changes
+- `backend/app/main.py`: centralized env parsing in `_parse_positive_limit` and `get_limits()` (logging a warning when clamping `per_ip > global_max`); replaced direct `os.getenv` limit reads in `create_scan_endpoint` and `get_limits_endpoint`, and capped `scans_left_today_for_you` with `min(ip_left, global_left)`.
+- `frontend/src/components/StatusBox.jsx`: extracted repeated loading skeletons and alert/retry blocks into reusable components without adding dependencies.
+- `frontend/src/pages/Report.jsx`: added `sevCounts`, segmented filter labels (`All <N>`, `High <N>`, `Medium <N>`, `Low <N>`), per-finding `copiedLocation` feedback (`Copy path`), `.code-wrap`/`.code-header`, and an explicit empty state when `sortedFindings.length === 0`.
+- `frontend/src/pages/Home.jsx`, `Scan.jsx`, `History.jsx`, `Layout.jsx`, `App.jsx`: small JSX updates keeping all routes and API contracts unchanged.
+
+### 3. Design Decisions
+- Clamped `per_ip` down to `global_max` with a warning in `get_limits()` instead of raising an error at startup: avoids crashing deployments on a misconfigured env override while guaranteeing the global limit invariant.
+- Kept all styling in `frontend/src/styles.css` with custom properties and extracted only `StatusBox.jsx` rather than adding Tailwind or a component library: keeps zero extra dependencies and stays straightforward to explain line by line.
+
+### 4. Assumptions
+- Pre-seeded `/api/examples` summaries may optionally omit `severity_counts`; `Home.jsx` renders severity mini-counts only when provided.
+
+### 5. Known Limits or Shortcuts
+- Live visual browser verification (Chrome DevTools screenshots / live DOM check) could not run in this environment because Chrome DevTools (`DevToolsActivePort`) was unavailable; UI correctness is verified via Vitest + Testing Library unit tests and production Vite build (`dist/`).
+
+### 6. Commands Run and Results
+- Pre-fix `.\.venv\Scripts\python.exe -m pytest tests/test_limits.py -v` (in `backend/`) -> `2 failed` (confirmed default `(10, 20)` and missing clamping/capping before fix).
+- Post-fix `.\.venv\Scripts\python.exe -m pytest -v` (in `backend/`) -> `129 passed, 1 skipped` in `7.24s` (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset).
+- `npm test` (in `frontend/`) -> `6 passed` (Vitest v2.1.9) in `11.58s`.
+- `npm run build` (in `frontend/`) -> `dist/` built cleanly (`42 modules transformed`, `1.32s`).
 
 ## Step 8b (eval results) (2026-12-10)
 - Modified `eval/README.md` (`Results` section only): populated the 9-bug table, 3-run table (`20261210T110541Z.json`, `20261210T110634Z.json`, `20261210T110705Z.json`; `elapsed_seconds` noted as `not saved in JSON`), `BUG-09` miss explanation (`backend/app/rules.py` `path-from-request`), and 3 caveats directly from `eval/results/*.json` and `eval/ground_truth.json`.
