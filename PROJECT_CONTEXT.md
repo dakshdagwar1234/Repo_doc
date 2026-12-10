@@ -92,7 +92,7 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 8 (README) complete: wrote concise 112-line root `README.md` with architecture diagram, eval results from the 3 live `repo-doctor-eval-demo` runs (`8/9` found = `88.9%` recall, `8/8` verified = `100.0%` precision, `0` false alarms, `0` decoy hits, `9` LLM calls, `8.52s`-`12.11s`), `BUG-09` miss analysis (`send_file` vs camelCase `path-from-request`), honest caveats & limitations, PowerShell local setup, and deployment notes; created `docs/screenshots/.gitkeep`. Zero code, test, or config changes.
+- Step 8b (eval results) complete: filled `eval/README.md` `Results` section directly from `eval/results/*.json` (`9` planted, `8` found = `88.9%` recall, `8` verified = `100.0%` precision, `0` false alarms, `0` decoy hits, `9` LLM calls, `BUG-09` missed due to `send_file` vs camelCase `path-from-request`, honest caveats). Zero code, test, or ground-truth changes.
 - Backend: **127 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.21s`.
 - Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
 
@@ -142,6 +142,9 @@ repo_doc/
 - Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
 - Share `path_priority` from `rules.py` between `agent.py` (seed ordering) and `pipeline.py` (merge representative ordering) so config files (`0`) and source files (`1`) outrank `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths (`3`).
 - Seed the first 80 lines of the top 3 ranked files directly when there are zero rule hits, forbid built-in tool calls, cap `gpt-oss` tool loops at 4 steps, and skip Gemini fallback unless `GEMINI_VERIFIED=1`.
+
+## Step 8b (eval results) (2026-12-10)
+- Modified `eval/README.md` (`Results` section only): populated the 9-bug table, 3-run table (`20261210T110541Z.json`, `20261210T110634Z.json`, `20261210T110705Z.json`; `elapsed_seconds` noted as `not saved in JSON`), `BUG-09` miss explanation (`backend/app/rules.py` `path-from-request`), and 3 caveats directly from `eval/results/*.json` and `eval/ground_truth.json`.
 
 ## Step 8 (README) (2026-12-10)
 
