@@ -21,17 +21,44 @@ AUTH_KEYWORDS_RE = re.compile(
 )
 
 CODE_EXTENSIONS = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rb", ".php"}
+TEST_DIRS = {"test", "tests", "spec", "fixtures", "mocks", "__tests__"}
 
 AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 GITHUB_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
 )
-QUOTED_SECRET_RE = re.compile(
-    r"""(?i)((?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*["']?\s*[:=]\s*["'])([^"'\s]{12,})(["'])"""
+# Two-tier secret patterns: strong names allow spaces/symbols (6+ chars);
+# password/token names require 8+ chars with no spaces. All patterns start at the keyword (linear).
+STRONG_QUOTED_SECRET_RES = (
+    re.compile(
+        r"""(?i)((?:secret|api_?key|private_key|client_secret)[A-Za-z0-9_]*["']?\s*\]?\s*[:=]\s*")([^"\n]{6,})(")"""
+    ),
+    re.compile(
+        r"""(?i)((?:secret|api_?key|private_key|client_secret)[A-Za-z0-9_]*["']?\s*\]?\s*[:=]\s*')([^'\n]{6,})(')"""
+    ),
 )
-UNQUOTED_SECRET_RE = re.compile(
-    r"""(?i)((?:secret|password|passwd|token|api_?key|private_key|client_secret)[A-Za-z0-9_]*\s*[:=]\s*)([^\s"'#]{12,})"""
+WEAK_QUOTED_SECRET_RES = (
+    re.compile(
+        r"""(?i)((?:password|passwd|token)[A-Za-z0-9_]*["']?\s*\]?\s*[:=]\s*")([^"\s]{8,})(")"""
+    ),
+    re.compile(
+        r"""(?i)((?:password|passwd|token)[A-Za-z0-9_]*["']?\s*\]?\s*[:=]\s*')([^'\s]{8,})(')"""
+    ),
 )
+QUOTED_SECRET_RES = STRONG_QUOTED_SECRET_RES + WEAK_QUOTED_SECRET_RES
+UNQUOTED_SECRET_RES = (
+    re.compile(
+        r"""(?i)((?:secret|api_?key|private_key|client_secret)[A-Za-z0-9_]*\s*[:=]\s*)([^\s"'#]{6,})"""
+    ),
+    re.compile(
+        r"""(?i)((?:password|passwd|token)[A-Za-z0-9_]*\s*[:=]\s*)([^\s"'#]{8,})"""
+    ),
+)
+_KEY_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+_UI_LABEL_KEY_RE = re.compile(
+    r"(?i)(?:_field|_label|_placeholder|_hint|_caption|_title|field|label|placeholder|hint|caption)$"
+)
+_STRING_LITERAL_RE = re.compile(r'"((?:\\.|[^"\\\n])*)"|\'((?:\\.|[^\'\\\n])*)\'')
 USED_FOR_SECURITY_FALSE_RE = re.compile(r"(?i)\busedforsecurity\s*=\s*False\b")
 
 RULES = [
@@ -62,7 +89,7 @@ RULES = [
         "id": "hardcoded-secret",
         "severity": "high",
         "title": "Hardcoded secret or credential",
-        "regex": QUOTED_SECRET_RE,
+        "regex": QUOTED_SECRET_RES[0],
         "file_types": None,
     },
     {
@@ -87,7 +114,7 @@ RULES = [
         "severity": "high",
         "title": "SQL built via string concatenation or f-string",
         "regex": re.compile(
-            r"""\.\s*(?:execute|executemany|query|raw)\s*\(\s*(?:f["']|[^)]*\+)"""
+            r"""(?i)(?:\.\s*(?:execute|executemany|query|raw)\s*\(\s*(?:f["']|[^)\n]{0,200}\+)|"(?:SELECT|INSERT|UPDATE|DELETE)\b[^"\n]{0,300}"\s*(?:%|\.format\s*\(|\+)|'(?:SELECT|INSERT|UPDATE|DELETE)\b[^'\n]{0,300}'\s*(?:%|\.format\s*\(|\+)|\bf(?:"(?:SELECT|INSERT|UPDATE|DELETE)\b[^"\n{]{0,200}\{[^"\n]*"|'(?:SELECT|INSERT|UPDATE|DELETE)\b[^'\n{]{0,200}\{[^'\n]*'))"""
         ),
         "file_types": CODE_EXTENSIONS,
     },
@@ -169,6 +196,22 @@ RULES = [
         "file_types": CODE_EXTENSIONS,
     },
     {
+        "id": "jwt-signature-not-verified",
+        "severity": "high",
+        "title": "JWT signature verification disabled",
+        "regex": re.compile(
+            r"""(?i)(?:jwt\.decode\s*\([^)\n]{0,200}\bverify\s*=\s*False\b|["']verify_signature["']\s*:\s*False\b|\balgorithms?\s*[:=]\s*\[?\s*["']none["'])"""
+        ),
+        "file_types": CODE_EXTENSIONS,
+    },
+    {
+        "id": "render-template-string",
+        "severity": "medium",
+        "title": "Possible template injection (needs review)",
+        "regex": re.compile(r"\brender_template_string\s*\("),
+        "file_types": {".py"},
+    },
+    {
         "id": "open-redirect",
         "severity": "medium",
         "title": "Open redirect from request parameter",
@@ -220,6 +263,42 @@ def _is_config_file(path: str) -> bool:
     return filename == ".env" or filename.startswith(".env.") or ext in CONFIG_EXTENSIONS
 
 
+def is_test_path(path: str) -> bool:
+    parts = path.lower().split("/")
+    filename = parts[-1]
+    stem, _ = os.path.splitext(filename)
+    if any(part in TEST_DIRS for part in parts[:-1]):
+        return True
+    return (
+        filename == "conftest.py"
+        or stem.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in filename
+        or ".spec." in filename
+    )
+
+
+def _is_ui_label_key(prefix: str) -> bool:
+    m = _KEY_NAME_RE.match(prefix)
+    return bool(m and _UI_LABEL_KEY_RE.search(m.group(0)))
+
+
+def _is_ignored_secret_match(match: re.Match[str]) -> bool:
+    val = match.group(2)
+    if val.startswith("****") or val == "AKIA****":
+        return True
+    return _is_ui_label_key(match.group(1)) or _is_template_placeholder(val)
+
+
+def _find_hardcoded_secret_match(line: str, is_config: bool) -> re.Match[str] | None:
+    patterns = QUOTED_SECRET_RES + (UNQUOTED_SECRET_RES if is_config else ())
+    for pat in patterns:
+        for match in pat.finditer(line):
+            if not _is_ignored_secret_match(match):
+                return match
+    return None
+
+
 def mask_secrets(text: str) -> str:
     masked = AWS_KEY_RE.sub("AKIA****", text)
     masked = GITHUB_TOKEN_RE.sub(
@@ -228,14 +307,27 @@ def mask_secrets(text: str) -> str:
 
     def _mask_kv(match: re.Match[str]) -> str:
         val = match.group(2)
-        if _is_template_placeholder(val):
+        if _is_ignored_secret_match(match):
             return match.group(0)
         suffix = match.group(3) if match.lastindex and match.lastindex >= 3 else ""
         return f"{match.group(1)}****({len(val)} chars){suffix}"
 
-    masked = QUOTED_SECRET_RE.sub(_mask_kv, masked)
-    masked = UNQUOTED_SECRET_RE.sub(_mask_kv, masked)
+    for pat in QUOTED_SECRET_RES + UNQUOTED_SECRET_RES:
+        masked = pat.sub(_mask_kv, masked)
     return masked
+
+
+def mask_literals(line: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            quote, val = '"', match.group(1)
+        else:
+            quote, val = "'", match.group(2)
+        if len(val) < 6 or val.startswith("****") or val == "AKIA****":
+            return match.group(0)
+        return f"{quote}****({len(val)} chars){quote}"
+
+    return _STRING_LITERAL_RE.sub(_replace, line)
 
 
 def scan_text(path: str, text: str) -> list[dict[str, object]]:
@@ -274,16 +366,16 @@ def scan_text(path: str, text: str) -> list[dict[str, object]]:
             if is_comment and not is_secret:
                 continue
 
-            if rule_id == "hardcoded-secret" and is_template_file:
-                continue
-
-            match = rule["regex"].search(line)
-            if not match and rule_id == "hardcoded-secret" and is_config:
-                match = UNQUOTED_SECRET_RE.search(line)
+            if rule_id == "hardcoded-secret":
+                if is_template_file:
+                    continue
+                match = _find_hardcoded_secret_match(line, is_config)
+            else:
+                match = rule["regex"].search(line)
             if not match:
                 continue
 
-            if rule_id == "hardcoded-secret" and _is_template_placeholder(match.group(2)):
+            if rule_id == "tls-verification-disabled" and "jwt" in line.lower():
                 continue
 
             if rule_id == "weak-crypto-hash" and USED_FOR_SECURITY_FALSE_RE.search(line):
