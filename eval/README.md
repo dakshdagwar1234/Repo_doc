@@ -51,11 +51,36 @@ Raw reports (with the `debug` field stripped) are saved under `eval/results/<tim
 
 ## Results
 
-> [!IMPORTANT]
-> All evaluation metrics recorded here must come directly from real runs of `eval/score.py` against the live GitHub repository — never estimate, extrapolate, or fill in numbers manually.
+Across 3 runs (`scanner_version: "3"`): **9** planted bugs, **8** found (**88.9%** recall), **8** verified findings (**8** correct, **100.0%** precision), **0** false alarms, and **0** decoy hits.
 
-| Run | Date | Scanner Version | Planted | Found | Recall | Verified | False Alarms | Precision | Decoy Hits | LLM Calls | Elapsed (s) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Run 1 | _TBD_ | _TBD_ | 9 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Run 2 | _TBD_ | _TBD_ | 9 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Run 3 | _TBD_ | _TBD_ | 9 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+### Planted Bugs
+
+| ID | Type | File | Found |
+| --- | --- | --- | --- |
+| BUG-01 | hardcoded-secret-key | `app/config.py` | yes |
+| BUG-02 | hardcoded-db-password | `app/config.py` | yes |
+| BUG-03 | sql-injection | `app/routes.py` | yes |
+| BUG-04 | command-injection | `app/routes.py` | yes |
+| BUG-05 | unsafe-deserialization | `app/routes.py` | yes |
+| BUG-06 | weak-password-hash | `app/auth.py` | yes |
+| BUG-07 | open-redirect | `app/routes.py` | yes |
+| BUG-08 | eval-user-input | `static/app.js` | yes |
+| BUG-09 | path-traversal | `app/routes.py` | no |
+
+### Runs
+
+| Run File | Elapsed (s) | LLM Calls | Found | False Alarms |
+| --- | --- | --- | --- | --- |
+| `eval/results/20261210T110541Z.json` | not saved in JSON | 9 | 8 | 0 |
+| `eval/results/20261210T110634Z.json` | not saved in JSON | 9 | 8 | 0 |
+| `eval/results/20261210T110705Z.json` | not saved in JSON | 9 | 8 | 0 |
+
+### Miss Analysis
+- **BUG-09 (`path-traversal` in `app/routes.py` line 56 with Flask `send_file`)**: in `backend/app/rules.py`, the `path-from-request` rule only looks for `readFile`, `readFileSync`, `sendFile`, and `open`, so Flask's `send_file` is not matched.
+
+### Caveats
+- The demo repo is small (9 bugs), so this is not a general accuracy number.
+- The three runs are not independent samples, because the rules are deterministic and the AI only confirms them.
+- The rules were tuned earlier on other repos (`NodeGoat`, `Vulnerable-Flask-App`, `vulpy`) before this repo was written. The scanner was not changed after the ground truth was committed.
+
+Misses are reported as misses; the scanner was not tuned to this repo.
