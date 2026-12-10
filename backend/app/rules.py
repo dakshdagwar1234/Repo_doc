@@ -325,6 +325,10 @@ def mask_literals(line: str) -> str:
             quote, val = "'", match.group(2)
         if len(val) < 6 or val.startswith("****") or val == "AKIA****":
             return match.group(0)
+        # Keep subscript/dict key names readable while masking secret values
+        trailing = line[match.end() :].lstrip()
+        if trailing.startswith(("]", ":")):
+            return match.group(0)
         return f"{quote}****({len(val)} chars){quote}"
 
     return _STRING_LITERAL_RE.sub(_replace, line)
