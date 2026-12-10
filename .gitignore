@@ -24,5 +24,6 @@ dist/
 exports/
 chat_exports/
 
-# Scratch scripts
+# Scratch scripts and eval results
 scripts/_*.py
+eval/results/
