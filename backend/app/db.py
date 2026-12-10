@@ -270,7 +270,12 @@ def list_examples() -> list[dict[str, object]]:
 
 
 def find_cached(
-    owner: str, repo: str, sha: str, focus: str, depth: str
+    owner: str,
+    repo: str,
+    sha: str,
+    focus: str,
+    depth: str,
+    scanner_version: str = "",
 ) -> dict[str, object] | None:
     with _connect() as conn:
         with conn.cursor() as cur:
@@ -288,10 +293,11 @@ def find_cached(
                   AND mode = 'full'
                   AND COALESCE(report->>'message', '') = ''
                   AND COALESCE(report->>'timed_out', 'false') = 'false'
+                  AND COALESCE(report->>'scanner_version', '') = %s
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
-                (owner, repo, sha, focus, depth),
+                (owner, repo, sha, focus, depth, scanner_version),
             )
             return cur.fetchone()
 

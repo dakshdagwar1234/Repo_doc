@@ -28,7 +28,7 @@ from app.github import (
     parse_repo_url,
 )
 from app.llm import LLMClient, LLMError
-from app.pipeline import run_scan
+from app.pipeline import SCANNER_VERSION, run_scan
 from app.ranker import DEPTH_LIMITS, fetch_and_scan, score_files, select_files
 
 load_dotenv(override=True)
@@ -311,7 +311,7 @@ def create_scan_endpoint(
 
     sha, branch = _handle_github_call(lambda: get_latest_commit_sha(owner, repo))
 
-    cached = db.find_cached(owner, repo, sha, body.focus, body.depth)
+    cached = db.find_cached(owner, repo, sha, body.focus, body.depth, SCANNER_VERSION)
     if cached is not None:
         copied = db.copy_cached_scan(str(cached["id"]), session_id, body.url)
         return JSONResponse(status_code=200, content=copied)

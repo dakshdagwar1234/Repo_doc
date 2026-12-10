@@ -13,7 +13,7 @@ from app.llm import (
     LLMRateLimitError,
 )
 from app.ranker import DEPTH_LIMITS, fetch_and_scan, rank_files, select_files
-from app.rules import mask_secrets
+from app.rules import mask_literals, mask_secrets
 from app.verifier import (
     MAX_VERIFY_FINDINGS,
     check_finding,
@@ -21,6 +21,7 @@ from app.verifier import (
     verify_with_llm,
 )
 
+SCANNER_VERSION = "2"
 VALID_FOCUS = {"all", "security", "secrets"}
 LIMITATIONS_TEXT = (
     "Cannot find business-logic bugs, scans the default branch only, "
@@ -123,9 +124,7 @@ def run_scan(
             passed_checks: list[dict[str, object]] = []
             for item in raw_candidates:
                 ok, reason = check_finding(snapshot, item)
-                if ok:
-                    passed_checks.append(item)
-                else:
+                if not ok:
                     rejected_by_checks += 1
                     dropped_findings.append(
                         {
@@ -134,6 +133,23 @@ def run_scan(
                             "reason": reason,
                         }
                     )
+                    continue
+
+                cat = item.get("category")
+                if (focus == "secrets" and cat != "secret") or (
+                    focus == "security" and cat == "secret"
+                ):
+                    rejected_by_checks += 1
+                    dropped_findings.append(
+                        {
+                            "file": item.get("file"),
+                            "line": item.get("line"),
+                            "reason": "out of focus",
+                        }
+                    )
+                    continue
+
+                passed_checks.append(item)
 
             deduped = deduplicate_findings(passed_checks)
             deduped_ids = {id(d) for d in deduped}
@@ -176,15 +192,19 @@ def run_scan(
                     llm, snapshot, item, debug_log=debug_log
                 )
                 if verdict == "confirmed":
+                    evidence = mask_secrets(str(item["evidence"]))
+                    if item.get("category") == "secret":
+                        evidence = mask_literals(evidence)
                     verified_findings.append(
                         {
                             "file": item["file"],
                             "line": item["line"],
                             "severity": item["severity"],
+                            "category": item["category"],
                             "title": item["title"],
                             "reason": item["reason"],
                             "fix": item["fix"],
-                            "evidence": mask_secrets(str(item["evidence"])),
+                            "evidence": evidence,
                         }
                     )
                 elif why.startswith("LLM error:"):
@@ -215,6 +235,7 @@ def run_scan(
         rule_matches, hidden_low_note = [], None
 
     return {
+        "scanner_version": SCANNER_VERSION,
         "repo": f"{owner}/{repo}",
         "branch": branch,
         "sha": sha[:7],
