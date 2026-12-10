@@ -158,7 +158,10 @@ export default function Report() {
           <div className="stat-tile">
             <span className="stat-label">Files scanned</span>
             <span className="stat-value">
-              {report.files_scanned ?? 0} of {report.files_total ?? 0}
+              Rules: {report.files_scanned ?? 0} of {report.files_total ?? 0}
+            </span>
+            <span className="stat-sub">
+              AI reviewed: {report.files_reviewed_by_ai ?? 0}
             </span>
           </div>
           <div className="stat-tile">
