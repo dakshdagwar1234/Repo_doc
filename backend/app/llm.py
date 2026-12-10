@@ -142,20 +142,21 @@ class LLMClient:
             raise LLMNotConfigured(f"{env_name} is not set")
 
         chain: list[tuple[str, str]] = [(self.provider, primary_model)]
+        gemini_verified = os.getenv("GEMINI_VERIFIED", "").strip() == "1"
 
         if self.provider == "groq":
-            fallback_model = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
-            if fallback_model and fallback_model != primary_model:
-                chain.append(("groq", fallback_model))
-            if self._get_api_key("gemini") and self._get_model("gemini"):
+            for env_name in ("GROQ_FALLBACK_MODEL", "GROQ_FALLBACK_MODEL_2"):
+                fb = os.getenv(env_name, "").strip()
+                if fb and ("groq", fb) not in chain:
+                    chain.append(("groq", fb))
+            if gemini_verified and self._get_api_key("gemini") and self._get_model("gemini"):
                 chain.append(("gemini", self._get_model("gemini")))
         else:
             if self._get_api_key("groq") and self._get_model("groq"):
-                groq_main = self._get_model("groq")
-                chain.append(("groq", groq_main))
-                groq_fb = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
-                if groq_fb and groq_fb != groq_main:
-                    chain.append(("groq", groq_fb))
+                for env_name in ("GROQ_MODEL", "GROQ_FALLBACK_MODEL", "GROQ_FALLBACK_MODEL_2"):
+                    m = os.getenv(env_name, "").strip()
+                    if m and ("groq", m) not in chain:
+                        chain.append(("groq", m))
 
         return chain
 
@@ -232,22 +233,36 @@ class LLMClient:
 
         status = response.status_code
 
-        # If Groq rejects reasoning_effort with HTTP 400, retry once without it
-        if (
-            provider == "groq"
-            and status == 400
-            and include_reasoning_effort
-            and "gpt-oss" in model.lower()
-        ):
-            return self._send_once(
-                provider,
-                model,
-                system,
-                messages,
-                max_tokens,
-                temperature,
-                include_reasoning_effort=False,
-            )
+        if status == 400 and provider == "groq":
+            detail = _extract_provider_message(response, keys_to_scrub)
+            detail_lower = detail.lower()
+            if "tool choice is none" in detail_lower:
+                reason = f"{link_label}: model attempted a tool call"
+                self.last_trace.append(
+                    {"provider": provider, "model": model, "path": req_path, "status": 400, "category": "tool call", "reason": reason}
+                )
+                err = LLMError(reason)
+                err.single_retry = True  # type: ignore[attr-defined]
+                raise err
+            if "parsing failed" in detail_lower:
+                reason = f"{link_label}: parsing failed" + (f": {detail}" if detail else "")
+                self.last_trace.append(
+                    {"provider": provider, "model": model, "path": req_path, "status": 400, "category": "parsing failed", "reason": reason}
+                )
+                err = LLMError(reason)
+                err.single_retry = True  # type: ignore[attr-defined]
+                raise err
+            # If Groq rejects reasoning_effort with HTTP 400, retry once without it
+            if include_reasoning_effort and "gpt-oss" in model.lower():
+                return self._send_once(
+                    provider,
+                    model,
+                    system,
+                    messages,
+                    max_tokens,
+                    temperature,
+                    include_reasoning_effort=False,
+                )
 
         if status == 429:
             reason = f"{link_label}: rate limited (429)"
@@ -293,9 +308,20 @@ class LLMClient:
         try:
             data = response.json()
             if provider == "groq":
-                content = data["choices"][0]["message"]["content"]
+                msg = data["choices"][0]["message"]
+                content = msg.get("content")
+                if msg.get("tool_calls"):
+                    reason = f"{link_label}: model attempted a tool call"
+                    self.last_trace.append(
+                        {"provider": provider, "model": model, "path": req_path, "status": status, "category": "tool call", "reason": reason}
+                    )
+                    err = LLMError(reason)
+                    err.single_retry = True  # type: ignore[attr-defined]
+                    raise err
             else:
                 content = data["candidates"][0]["content"]["parts"][0]["text"]
+        except LLMError:
+            raise
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             reason = f"{link_label}: bad reply"
             self.last_trace.append(
@@ -309,7 +335,7 @@ class LLMClient:
                 {"provider": provider, "model": model, "path": req_path, "status": status, "category": "empty reply", "reason": reason}
             )
             err = LLMError(reason)
-            err.empty_reply = True  # type: ignore[attr-defined]
+            err.single_retry = True  # type: ignore[attr-defined]
             raise err
 
         self.last_trace.append(
@@ -329,7 +355,7 @@ class LLMClient:
     ) -> tuple[str, float]:
         waited = waited_so_far
         last_exc: LLMError | None = None
-        retried_empty = False
+        retried_soft = False
 
         for attempt in range(MAX_ATTEMPTS):
             try:
@@ -348,8 +374,8 @@ class LLMClient:
                         pass
             except LLMError as exc:
                 last_exc = exc
-                if getattr(exc, "empty_reply", False) and not retried_empty:
-                    retried_empty = True
+                if getattr(exc, "single_retry", False) and not retried_soft:
+                    retried_soft = True
                     delay = 1.0
                 elif getattr(exc, "retryable", False):
                     delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
