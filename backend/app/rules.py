@@ -22,6 +22,12 @@ AUTH_KEYWORDS_RE = re.compile(
 
 CODE_EXTENSIONS = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rb", ".php"}
 TEST_DIRS = {"test", "tests", "spec", "fixtures", "mocks", "__tests__"}
+_LOW_PRIO_DIRS = {"docs", "doc", "views", "view", "tutorial", "tutorials", "example", "examples"}
+_LOW_PRIO_EXTS = {".html", ".htm", ".md", ".rst", ".txt"}
+_CONFIG_DIRS = {"config", "configs", "conf", "settings", "env"}
+_STATIC_DOC_WRITE_RE = re.compile(
+    r"""\bdocument\.write\s*\(\s*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`$\\\n])*`)\s*\)"""
+)
 
 AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 GITHUB_TOKEN_RE = re.compile(
@@ -278,6 +284,25 @@ def is_test_path(path: str) -> bool:
     )
 
 
+def path_priority(path: str) -> int:
+    """Rank config and non-doc code paths ahead of html/md/views/tutorial paths."""
+    parts = path.lower().split("/")
+    dirs = set(parts[:-1])
+    filename = parts[-1]
+    _, ext = os.path.splitext(filename)
+    if (dirs & _LOW_PRIO_DIRS) or ext in _LOW_PRIO_EXTS:
+        return 3
+    if (
+        (dirs & _CONFIG_DIRS)
+        or _is_config_file(path)
+        or filename.startswith(("config", "settings", ".env"))
+    ):
+        return 0
+    if ext in CODE_EXTENSIONS:
+        return 1
+    return 2
+
+
 def _is_ui_label_key(prefix: str) -> bool:
     m = _KEY_NAME_RE.match(prefix)
     return bool(m and _UI_LABEL_KEY_RE.search(m.group(0)))
@@ -381,6 +406,14 @@ def scan_text(path: str, text: str) -> list[dict[str, object]]:
 
             if rule_id == "tls-verification-disabled" and "jwt" in line.lower():
                 continue
+
+            if rule_id == "unsafe-html" and "document.write" in match.group(0):
+                if (
+                    ".innerHTML" not in line
+                    and "dangerouslySetInnerHTML" not in line
+                    and _STATIC_DOC_WRITE_RE.search(line)
+                ):
+                    continue
 
             if rule_id == "weak-crypto-hash" and USED_FOR_SECURITY_FALSE_RE.search(line):
                 continue
