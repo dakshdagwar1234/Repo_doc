@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hmac
+import ipaddress
 import os
 import threading
 import time
@@ -124,15 +125,43 @@ def _require_session_id(x_session_id: str | None) -> str:
         raise HTTPException(status_code=400, detail="Missing or invalid session id") from exc
 
 
+_INTERNAL_IP_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::/128"),
+)
+
+
+def _is_internal_or_unusable_ip(raw: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return True
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return True
+    return any(addr in net for net in _INTERNAL_IP_NETS)
+
+
 def _get_client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for", "").strip()
     if xff:
-        parts = [p.strip() for p in xff.split(",") if p.strip()]
-        if parts:
+        public_from_right: list[str] = []
+        for part in reversed(xff.split(",")):
+            entry = part.strip()
+            if entry and not _is_internal_or_unusable_ip(entry):
+                public_from_right.append(entry)
+        if public_from_right:
             hops = max(1, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1"))
-            if len(parts) >= hops:
-                return parts[-hops]
-            return parts[-1]
+            idx = hops - 1 if len(public_from_right) >= hops else 0
+            return public_from_right[idx]
     return request.client.host if request.client else "unknown"
 
 
@@ -195,6 +224,18 @@ def health() -> dict[str, str]:
 def _require_debug_endpoints() -> None:
     if os.getenv("ENABLE_DEBUG_ENDPOINTS", "").strip() != "1":
         raise HTTPException(status_code=404, detail="Not found.")
+
+
+@app.get("/api/debug/ip")
+def debug_ip(request: Request) -> dict[str, object]:
+    _require_debug_endpoints()
+    hops = max(1, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1"))
+    return {
+        "xff": request.headers.get("x-forwarded-for", ""),
+        "chosen": _get_client_ip(request),
+        "client_host": request.client.host if request.client else "unknown",
+        "hops": hops,
+    }
 
 
 @app.get("/api/repo-check")
