@@ -36,6 +36,7 @@ repo_doc/
         ├── test_accuracy.py
         ├── test_agent.py
         ├── test_db.py
+        ├── test_eval_score.py
         ├── test_github.py
         ├── test_hardening.py
         ├── test_llm.py
@@ -69,13 +70,28 @@ repo_doc/
             ├── Home.jsx
             ├── Report.jsx
             └── Scan.jsx
+└── eval/
+    ├── README.md
+    ├── ground_truth.json
+    ├── score.py
+    └── vulnerable-demo/
+        ├── .env.example
+        ├── DEPLOYMENT.md
+        ├── README.md
+        ├── app/
+        │   ├── __init__.py
+        │   ├── auth.py
+        │   ├── config.py
+        │   ├── routes.py
+        │   └── utils.py
+        └── static/
+            └── app.js
 ```
 
 ## Current Status
-- Step 5f complete: replaced zero-hit tool-prompt seeds with the first 80 lines of the top 3 ranked files (`agent.py`), forbade built-in tool calls across `agent.py` & `verifier.py`, capped `gpt-oss` tool steps at 4, added single-retry handling in `llm.py` for `tool_calls` replies and HTTP 400 `"Tool choice is none"` / `"Parsing failed"` plus optional `GROQ_FALLBACK_MODEL_2`, gated Gemini behind `GEMINI_VERIFIED=1`, normalized `N: ` line-number prefixes in `check_finding`, and returned `mode="full"` with `"AI review failed and no rule matches were found."` when AI fails with zero rule hits.
-- Backend: **121 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.28s`.
+- Step 7 (eval harness) complete: created held-out `eval/vulnerable-demo` repo (9 planted bugs, 3 safe decoys, realistic benign files, no scanner edits), verified `eval/ground_truth.json`, built `eval/score.py` and offline tests in `backend/tests/test_eval_score.py`, and added `eval/README.md`. Awaiting user push of `eval/vulnerable-demo` to `https://github.com/dakshdagwar1234/repo-doctor-eval-demo` before running the 3 live evaluation scans.
+- Backend: **127 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.21s`.
 - Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
-- Live proofs (`all`, `quick`): `TunnelIt` (`mode=full`, `verified=0`, `llm_calls=1`, `2.92s`), `Canteen-Management` (`mode=full`, `verified=0`, `llm_calls=1`, `3.94s`), `NodeGoat` (`mode=full`, `verified=8`, `llm_calls=10`, `10.98s`).
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -123,6 +139,34 @@ repo_doc/
 - Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
 - Share `path_priority` from `rules.py` between `agent.py` (seed ordering) and `pipeline.py` (merge representative ordering) so config files (`0`) and source files (`1`) outrank `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths (`3`).
 - Seed the first 80 lines of the top 3 ranked files directly when there are zero rule hits, forbid built-in tool calls, cap `gpt-oss` tool loops at 4 steps, and skip Gemini fallback unless `GEMINI_VERIFIED=1`.
+
+## Step 7 (eval) (2026-12-10)
+
+### 1. Files Created or Modified
+- Created `eval/vulnerable-demo/` (9 files: `README.md`, `DEPLOYMENT.md`, `.env.example`, `app/__init__.py`, `app/config.py`, `app/utils.py`, `app/auth.py`, `app/routes.py`, `static/app.js`) with 9 planted bugs, 3 safe decoys, and fake secrets only.
+- Created `eval/ground_truth.json`: ground truth list of 9 bugs (exact `line`, `category`, `type`, `acceptable_lines`) and 3 decoys.
+- Created `eval/score.py` & modified `.gitignore` (`eval/results/`): CLI evaluator invoking `run_scan(..., focus="all", depth="standard")` or loading `--local-report`, saving debug-stripped raw reports, matching findings once per bug, detecting decoy hits, and printing recall/precision scorecard.
+- Created `backend/tests/test_eval_score.py`: 6 offline unit tests covering exact line, neighbouring line, wrong file, duplicate match, decoy hit, empty report, and `debug` stripping.
+- Created `eval/README.md`: evaluation methodology, ground-truth table, usage instructions, and empty Results placeholders.
+
+### 2. Code Changes
+- Zero changes to any scanner code (`rules.py`, `agent.py`, `verifier.py`, `pipeline.py`, `llm.py`).
+- `eval/score.py`: added `load_ground_truth`, `score_report`, `save_raw_report`, `print_scorecard`, and `main`.
+- `backend/tests/test_eval_score.py`: imported `eval/score.py` via `importlib` to test all matching rules offline.
+
+### 3. Design Decisions
+- Kept `eval/vulnerable-demo` inside `eval/` as plain files (no `.git` folder inside it) so it stays tracked in `Repo_doc` while letting the user initialize and push it cleanly as a separate public GitHub repo root (`repo-doctor-eval-demo`).
+- Ignored `eval/results/` in `.gitignore` so saving live scan outputs does not dirty the git working tree.
+
+### 4. Assumptions
+- Ground truth `acceptable_lines` includes +/- 1 neighbouring lines for multi-line statements without overlapping adjacent distinct bugs (`app/config.py:4`, `:5`, `:6` kept strictly disjoint).
+
+### 5. Known Limits or Shortcuts
+- Live 3-run evaluation against `https://github.com/dakshdagwar1234/repo-doctor-eval-demo` awaits user creation/push of the standalone public repo.
+
+### 6. Commands Run and Results
+- Line-number verification script against `eval/vulnerable-demo/` -> all 9 bugs and 3 decoys matched expected lines.
+- `.\backend\.venv\Scripts\python.exe -m pytest -v` (inside `backend/`) -> `127 passed, 1 skipped` in `5.21s`.
 
 ## Step 5f (2026-12-10)
 
