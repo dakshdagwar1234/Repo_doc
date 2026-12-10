@@ -47,6 +47,7 @@ repo_doc/
         ├── test_scans_api.py
         ├── test_step5d.py
         ├── test_step5e.py
+        ├── test_step5f.py
         └── test_verifier.py
 └── frontend/
     ├── .env.example
@@ -71,10 +72,10 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 5e complete: added `path_priority` in `rules.py` to sort config and non-doc source paths before `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths in both the agent seed (`agent.py`) and cross-file finding merge (`pipeline.py`), and updated `unsafe-html` to ignore static `document.write("<script ...>")` literals with no variables or concatenation.
-- Backend: **113 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.15s`.
+- Step 5f complete: replaced zero-hit tool-prompt seeds with the first 80 lines of the top 3 ranked files (`agent.py`), forbade built-in tool calls across `agent.py` & `verifier.py`, capped `gpt-oss` tool steps at 4, added single-retry handling in `llm.py` for `tool_calls` replies and HTTP 400 `"Tool choice is none"` / `"Parsing failed"` plus optional `GROQ_FALLBACK_MODEL_2`, gated Gemini behind `GEMINI_VERIFIED=1`, normalized `N: ` line-number prefixes in `check_finding`, and returned `mode="full"` with `"AI review failed and no rule matches were found."` when AI fails with zero rule hits.
+- Backend: **121 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.28s`.
 - Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
-- Live proof on `OWASP/NodeGoat` (`all`, `quick`) x2: both runs verified `7` findings (`15.28s` and `19.19s`) including `config/env/all.js:8` (`cookieSecret: "****(30 chars)"`), `config/env/development.js:6` (`zapApiKey: "****(26 chars)"`), and `config/env/test.js:6` (`zapApiKey: "****(26 chars)"`), with `0` dropped checks.
+- Live proofs (`all`, `quick`): `TunnelIt` (`mode=full`, `verified=0`, `llm_calls=1`, `2.92s`), `Canteen-Management` (`mode=full`, `verified=0`, `llm_calls=1`, `3.94s`), `NodeGoat` (`mode=full`, `verified=8`, `llm_calls=10`, `10.98s`).
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -121,6 +122,40 @@ repo_doc/
 - Share `is_test_path` from `rules.py` between `ranker.py` and `verifier.py` so non-secret findings in test files are rejected while secret findings remain allowed.
 - Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
 - Share `path_priority` from `rules.py` between `agent.py` (seed ordering) and `pipeline.py` (merge representative ordering) so config files (`0`) and source files (`1`) outrank `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths (`3`).
+- Seed the first 80 lines of the top 3 ranked files directly when there are zero rule hits, forbid built-in tool calls, cap `gpt-oss` tool loops at 4 steps, and skip Gemini fallback unless `GEMINI_VERIFIED=1`.
+
+## Step 5f (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/agent.py`: seeded top 3 ranked files (first 80 lines, masked, tag-neutralized) when no rule hits exist, updated `SYSTEM_PROMPT` to forbid built-in tools and request immediate `report` when code is present, and capped tool calls at 4 for `gpt-oss` models.
+- Modified `backend/app/verifier.py`: added plain-JSON / no-built-in-tools instruction to `VERIFIER_SYSTEM_PROMPT`, and stripped optional `N: ` line-number prefixes in `check_finding` only when raw evidence fails to match directly.
+- Modified `backend/app/llm.py` & `.env.example`: retried Groq `tool_calls` replies and HTTP 400 `"Tool choice is none"` / `"Parsing failed"` once on the same model (`single_retry`), added optional `GROQ_FALLBACK_MODEL_2`, and gated Gemini behind `GEMINI_VERIFIED=1`.
+- Modified `backend/app/pipeline.py`: returned `mode="full"`, `findings=[]`, and `"AI review failed and no rule matches were found."` when all LLM links fail on a repo with zero rule hits.
+- Created `backend/tests/test_step5f.py`; updated `backend/tests/test_llm.py` (`GEMINI_VERIFIED=1` in `_set_default_env`).
+
+### 2. Code Changes
+- `agent.py`: replaced `"No static rule hits found. Use list_files..."` with top-3 file `<file_content>` seeding (`start=1, end=80`), added `MAX_TOOL_STEPS_GPT_OSS = 4` and `_is_gpt_oss_llm`, updated `SYSTEM_PROMPT`.
+- `verifier.py`: updated `VERIFIER_SYSTEM_PROMPT`; added fallback regex `r"^\s*\d+:\s*"` stripping in `check_finding` when model copies line prefixes from `<file_content>`.
+- `llm.py`: added `GROQ_FALLBACK_MODEL_2` and `GEMINI_VERIFIED=1` check in `_build_chain`; handled `tool_calls`, `"Tool choice is none"`, and `"Parsing failed"` with `single_retry` (`retried_soft`) in `_send_once` and `_call_link_with_retry`.
+- `pipeline.py`: handled `llm_error_msg is not None and not rule_hits and scan_res["scanned"] > 0` as `mode = "full"`.
+
+### 3. Design Decisions
+- Kept existing tool handlers (`list_files`, `read_file`, `search_code`) active even when the seed already contains code, capping at 4 steps only for `gpt-oss`: preserves agent exploration if truly needed while preventing runaway loops.
+- Gated Gemini fallback behind `GEMINI_VERIFIED=1` rather than removing Gemini support entirely: stops failing noise on unverified keys while remaining reversible via one env flag.
+
+### 4. Assumptions
+- `GROQ_FALLBACK_MODEL_2` is unset by default in `.env.example` and `.env`.
+
+### 5. Known Limits or Shortcuts
+- `_is_gpt_oss_llm` checks `last_trace` and `_get_model("groq")`; custom mock LLMs without those attributes are not artificially capped at 4 tool steps.
+
+### 6. Commands Run and Results
+- Pre-fix diagnostic on `TunnelIt` (`0` hits) and `Canteen-Management` (`33` low hits, `"No static rule hits"` seed) showed `openai/gpt-oss-120b` and `openai/gpt-oss-20b` failing with `200 empty=True`, `400 Tool choice is none, but model called a tool`, `400 Parsing failed`, and `429`/`503` retries.
+- Pre-fix `pytest tests/test_step5f.py -v` -> `7 failed` in `0.63s`.
+- Post-fix `pytest -v` -> `121 passed, 1 skipped` in `5.28s`.
+- Post-fix `scripts/run_scan.py https://github.com/dakshdagwar1234/TunnelIt all quick` -> `mode: full`, `counts: {'candidates': 0, 'rejected_by_checks': 0, 'rejected_by_verifier': 0, 'verified': 0, 'not_checked': 0}`, `llm_calls: 1`, `2.92s`.
+- Post-fix `scripts/run_scan.py https://github.com/dakshdagwar1234/Canteen-Management all quick` -> `mode: full`, `counts: {'candidates': 1, 'rejected_by_checks': 1, 'rejected_by_verifier': 0, 'verified': 0, 'not_checked': 0}`, `llm_calls: 1`, `3.94s`.
+- Post-fix `scripts/run_scan.py https://github.com/OWASP/NodeGoat all quick` -> `mode: full`, `counts: {'candidates': 9, 'rejected_by_checks': 0, 'rejected_by_verifier': 1, 'verified': 8, 'not_checked': 0}`, `llm_calls: 10`, `10.98s`.
 
 ## Step 5e (2026-12-10)
 
