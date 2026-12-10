@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hmac
 import ipaddress
+import logging
 import os
 import threading
 import time
@@ -179,9 +180,36 @@ def _next_utc_midnight_iso() -> str:
     return tomorrow.isoformat()
 
 
-def _get_limits_config() -> tuple[int, int]:
-    per_ip = int(os.getenv("MAX_SCANS_PER_IP_PER_DAY", "10") or "10")
-    global_max = int(os.getenv("MAX_SCANS_PER_DAY", "20") or "20")
+DEFAULT_PER_IP_LIMIT = 20
+DEFAULT_GLOBAL_LIMIT = 50
+logger = logging.getLogger(__name__)
+
+
+def _parse_positive_limit(raw: str | None, default: int) -> int:
+    if not raw or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return val if val > 0 else default
+
+
+def get_limits() -> tuple[int, int]:
+    per_ip = _parse_positive_limit(
+        os.getenv("MAX_SCANS_PER_IP_PER_DAY"), DEFAULT_PER_IP_LIMIT
+    )
+    global_max = _parse_positive_limit(
+        os.getenv("MAX_SCANS_PER_DAY"), DEFAULT_GLOBAL_LIMIT
+    )
+    if per_ip > global_max:
+        logger.warning(
+            "MAX_SCANS_PER_IP_PER_DAY (%d) exceeds MAX_SCANS_PER_DAY (%d); clamping per-IP limit to %d.",
+            per_ip,
+            global_max,
+            global_max,
+        )
+        per_ip = global_max
     return per_ip, global_max
 
 
@@ -357,7 +385,7 @@ def create_scan_endpoint(
         copied = db.copy_cached_scan(str(cached["id"]), session_id, body.url)
         return JSONResponse(status_code=200, content=copied)
 
-    per_ip_limit, global_limit = _get_limits_config()
+    per_ip_limit, global_limit = get_limits()
     resets_at = _next_utc_midnight_iso()
     client_ip = _get_client_ip(request)
     bypass_ip = _has_valid_eval_key(request)
@@ -469,13 +497,15 @@ def get_limits_endpoint(
     request: Request,
     x_session_id: str | None = Header(default=None),
 ) -> dict[str, object]:
-    per_ip_limit, global_limit = _get_limits_config()
+    per_ip_limit, global_limit = get_limits()
     client_ip = _get_client_ip(request)
     ip_used = db.get_ip_count(client_ip)
     global_used = db.count_fresh_scans_today()
 
+    global_left = max(0, global_limit - global_used)
+    ip_left = max(0, per_ip_limit - ip_used)
     return {
-        "scans_left_today_for_you": max(0, per_ip_limit - ip_used),
-        "scans_left_today_global": max(0, global_limit - global_used),
+        "scans_left_today_for_you": min(ip_left, global_left),
+        "scans_left_today_global": global_left,
         "resets_at": _next_utc_midnight_iso(),
     }
