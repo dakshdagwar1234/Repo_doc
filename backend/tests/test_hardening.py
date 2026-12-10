@@ -182,5 +182,5 @@ def test_repro_9_cache_skips_message_and_timed_out_and_is_case_insensitive():
     assert fdb.find_cached("owner", "repo", "sha2", "all", "quick") is None
 
     s3 = fdb.create_scan(None, "https://github.com/Owner/Repo", "Owner", "Repo", "main", "sha3", "all", "quick")
-    fdb.save_report(s3, {"mode": "full", "files_scanned": 1, "files_total": 1, "findings": [], "timed_out": False, "message": None, "scanner_version": "2"})
+    fdb.save_report(s3, {"mode": "full", "files_scanned": 1, "files_total": 1, "findings": [], "timed_out": False, "message": None, "scanner_version": "3"})
     assert fdb.find_cached("owner", "repo", "sha3", "all", "quick") is not None

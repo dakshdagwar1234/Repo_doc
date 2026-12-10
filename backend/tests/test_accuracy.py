@@ -296,7 +296,7 @@ def test_repro_9_verifier_applies_corrected_title():
 
 
 def test_repro_10_cache_requires_current_scanner_version():
-    assert pipeline.SCANNER_VERSION == "2"
+    assert pipeline.SCANNER_VERSION == "3"
     fdb = FakeDB()
     old_id = fdb.create_scan(None, "https://github.com/o/r", "o", "r", "main", "sha1", "all", "quick")
     fdb.save_report(old_id, {"mode": "full", "files_scanned": 1, "files_total": 1, "findings": []})
@@ -360,7 +360,7 @@ def test_repro_11_report_masks_quoted_literals_in_secret_evidence(monkeypatch):
     report = pipeline.run_scan("https://github.com/o/r", focus="all", llm=llm)
     assert len(report["findings"]) == 1
     assert raw_val not in json.dumps(report)
-    assert report["scanner_version"] == "2"
+    assert report["scanner_version"] == "3"
 
 
 def test_mask_literals_behavior():
