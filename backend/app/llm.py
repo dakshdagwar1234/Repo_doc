@@ -174,9 +174,11 @@ class LLMClient:
 
         if provider == "groq":
             is_gpt_oss = "gpt-oss" in model.lower()
-            effective_max = (
-                max(max_tokens, MIN_REASONING_MAX_TOKENS) if is_gpt_oss else max_tokens
-            )
+            if is_gpt_oss:
+                floor = 2500 if max_tokens >= 1500 else MIN_REASONING_MAX_TOKENS
+                effective_max = max(max_tokens, floor)
+            else:
+                effective_max = max_tokens
             payload: dict[str, object] = {
                 "model": model,
                 "messages": [{"role": "system", "content": system}, *messages],
@@ -306,7 +308,9 @@ class LLMClient:
             self.last_trace.append(
                 {"provider": provider, "model": model, "path": req_path, "status": status, "category": "empty reply", "reason": reason}
             )
-            raise LLMError(reason)
+            err = LLMError(reason)
+            err.empty_reply = True  # type: ignore[attr-defined]
+            raise err
 
         self.last_trace.append(
             {"provider": provider, "model": model, "path": req_path, "status": status, "category": "ok", "reason": "ok"}
@@ -325,6 +329,7 @@ class LLMClient:
     ) -> tuple[str, float]:
         waited = waited_so_far
         last_exc: LLMError | None = None
+        retried_empty = False
 
         for attempt in range(MAX_ATTEMPTS):
             try:
@@ -343,9 +348,13 @@ class LLMClient:
                         pass
             except LLMError as exc:
                 last_exc = exc
-                if not getattr(exc, "retryable", False):
+                if getattr(exc, "empty_reply", False) and not retried_empty:
+                    retried_empty = True
+                    delay = 1.0
+                elif getattr(exc, "retryable", False):
+                    delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
+                else:
                     raise
-                delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
 
             if attempt == MAX_ATTEMPTS - 1:
                 break
