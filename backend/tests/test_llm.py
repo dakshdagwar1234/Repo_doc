@@ -20,6 +20,8 @@ def _set_default_env(monkeypatch):
     monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
     monkeypatch.setenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_VERIFIED", "1")
+    monkeypatch.delenv("GROQ_FALLBACK_MODEL_2", raising=False)
 
 
 def test_llm_success_groq_and_gemini(monkeypatch):
