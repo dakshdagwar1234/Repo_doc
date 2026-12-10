@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.github import GitHubError
+from app.pipeline import SCANNER_VERSION
 
 
 class FakeDB:
@@ -126,7 +127,7 @@ class FakeDB:
                 if s["is_example"] and s["status"] == "done"
             ]
 
-    def find_cached(self, owner, repo, sha, focus, depth):
+    def find_cached(self, owner, repo, sha, focus, depth, scanner_version=SCANNER_VERSION):
         with self.lock:
             for s in reversed(list(self.scans.values())):
                 report = s.get("report") or {}
@@ -140,6 +141,7 @@ class FakeDB:
                     and s["mode"] == "full"
                     and not report.get("message")
                     and not report.get("timed_out")
+                    and report.get("scanner_version", "") == scanner_version
                 ):
                     return s
         return None
@@ -190,6 +192,7 @@ def _setup(monkeypatch):
         main,
         "run_scan",
         lambda url, focus="all", depth="quick", llm=None, on_event=None: {
+            "scanner_version": SCANNER_VERSION,
             "repo": "o/r",
             "branch": "main",
             "sha": "abc1234",
