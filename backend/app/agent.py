@@ -79,6 +79,7 @@ def _build_seed_message(
     ranked_files: list[str],
     rule_hits: list[dict[str, object]],
     focus: str,
+    seed_files_out: set[str] | None = None,
 ) -> str:
     # Skip low-severity hints and non-secret comment-only hits in the agent seed
     filtered_hits = []
@@ -133,6 +134,8 @@ def _build_seed_message(
     if selected_groups:
         parts.append("Candidate rule hits with context:")
         for path, line_no, rid, items in selected_groups:
+            if seed_files_out is not None:
+                seed_files_out.add(path)
             rep = items[0]
             start = max(1, line_no - 5)
             end = line_no + 5
@@ -166,9 +169,12 @@ def run_agent(
     debug_log: list[dict[str, str]] | None = None,
     stats_out: dict[str, int] | None = None,
 ) -> list[dict[str, object]]:
+    reviewed_files: set[str] = set()
     seed = {
         "role": "user",
-        "content": _build_seed_message(snapshot, ranked_files, rule_hits, focus),
+        "content": _build_seed_message(
+            snapshot, ranked_files, rule_hits, focus, seed_files_out=reviewed_files
+        ),
     }
     history: list[dict[str, str]] = []
     bad_replies = 0
@@ -215,6 +221,7 @@ def run_agent(
             _emit(on_event, {"type": "report", "count": len(findings)})
             if stats_out is not None:
                 stats_out["tool_calls"] = tool_calls
+                stats_out["files_reviewed"] = len(reviewed_files)
             return findings
 
         if action in ("list_files", "read_file", "search_code"):
@@ -243,6 +250,8 @@ def run_agent(
                         },
                     )
                     body = read_file(snapshot, path, start=start, end=end_int)
+                    if path in snapshot:
+                        reviewed_files.add(path)
                     obs = f'<file_content path="{path}">\n{body}\n</file_content>'
                 else:
                     query = str(cmd.get("text", ""))
@@ -275,4 +284,5 @@ def run_agent(
 
     if stats_out is not None:
         stats_out["tool_calls"] = tool_calls
+        stats_out["files_reviewed"] = len(reviewed_files)
     return []

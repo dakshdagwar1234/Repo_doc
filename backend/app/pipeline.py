@@ -13,7 +13,7 @@ from app.llm import (
     LLMRateLimitError,
 )
 from app.ranker import DEPTH_LIMITS, fetch_and_scan, rank_files, select_files
-from app.rules import mask_literals, mask_secrets
+from app.rules import mask_literals, mask_secrets, split_lines
 from app.verifier import (
     MAX_VERIFY_FINDINGS,
     check_finding,
@@ -21,7 +21,7 @@ from app.verifier import (
     verify_with_llm,
 )
 
-SCANNER_VERSION = "2"
+SCANNER_VERSION = "3"
 VALID_FOCUS = {"all", "security", "secrets"}
 LIMITATIONS_TEXT = (
     "Cannot find business-logic bugs, scans the default branch only, "
@@ -97,7 +97,7 @@ def run_scan(
     verified_findings: list[dict[str, object]] = []
     dropped_findings: list[dict[str, object]] = []
     debug_log: list[dict[str, str]] = []
-    agent_stats: dict[str, int] = {"tool_calls": 0}
+    agent_stats: dict[str, int] = {"tool_calls": 0, "files_reviewed": 0}
     rejected_by_checks = 0
     rejected_by_verifier = 0
     not_checked = 0
@@ -172,8 +172,40 @@ def run_scan(
                 )
             )
 
-            to_verify = deduped[:MAX_VERIFY_FINDINGS]
-            not_checked = max(0, len(deduped) - len(to_verify))
+            # Merge identical findings (same title and stripped source line) across different files
+            merged: list[dict[str, object]] = []
+            seen_identical: dict[tuple[str, str], dict[str, object]] = {}
+            also_in_paths: dict[int, list[str]] = {}
+            for item in deduped:
+                path = str(item.get("file", ""))
+                line_no = int(item.get("line", 0))  # type: ignore[arg-type]
+                file_lines = split_lines(snapshot.get(path, ""))
+                line_txt = (
+                    file_lines[line_no - 1].strip()
+                    if 1 <= line_no <= len(file_lines)
+                    else str(item.get("evidence", "")).strip()
+                )
+                key = (str(item.get("title", "")).strip().lower(), line_txt)
+                primary = seen_identical.get(key)
+                if primary is None:
+                    seen_identical[key] = item
+                    also_in_paths[id(item)] = []
+                    merged.append(item)
+                else:
+                    rejected_by_checks += 1
+                    dropped_findings.append(
+                        {"file": item.get("file"), "line": item.get("line"), "reason": "duplicate"}
+                    )
+                    if path != primary.get("file") and path not in also_in_paths[id(primary)]:
+                        also_in_paths[id(primary)].append(path)
+
+            for primary in merged:
+                extras = also_in_paths.get(id(primary), [])[:5]
+                if extras:
+                    primary["reason"] = f"{str(primary['reason']).rstrip()} also in: {', '.join(extras)}"
+
+            to_verify = merged[:MAX_VERIFY_FINDINGS]
+            not_checked = max(0, len(merged) - len(to_verify))
 
             for idx, item in enumerate(to_verify, start=1):
                 if llm.calls_left <= 0:
@@ -241,6 +273,7 @@ def run_scan(
         "sha": sha[:7],
         "files_total": files_total,
         "files_scanned": scan_res["scanned"],
+        "files_reviewed_by_ai": 0 if mode == "rules_only" else agent_stats.get("files_reviewed", 0),
         "files_unreadable": scan_res["unreadable"],
         "files_failed": scan_res["failed"],
         "timed_out": scan_res["timed_out"],
