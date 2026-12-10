@@ -42,10 +42,19 @@ export default function Layout({ children }) {
       <main className="main-content">{children}</main>
 
       <footer className="site-footer">
-        <p>
-          Repo Doctor scans the default branch of public GitHub repos. Not a substitute
-          for a security review.
-        </p>
+        <div className="footer-inner">
+          <p>
+            Repo Doctor scans the default branch of public GitHub repos. Not a substitute
+            for a security review.
+          </p>
+          <a
+            href="https://github.com/dakshdagwar1234/Repo_doc"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub Repo
+          </a>
+        </div>
       </footer>
     </div>
   );

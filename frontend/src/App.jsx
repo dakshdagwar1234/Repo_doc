@@ -9,11 +9,15 @@ function NotFound() {
   return (
     <div className="page">
       <div className="card">
-        <h1>Page not found</h1>
-        <p className="muted">The page you requested does not exist.</p>
-        <Link to="/" className="btn-primary">
-          Back to Home
-        </Link>
+        <h1>404 — Page not found</h1>
+        <p className="muted">
+          The page you asked for does not exist or may have moved.
+        </p>
+        <div className="actions-row">
+          <Link to="/" className="btn-primary">
+            Back to Home
+          </Link>
+        </div>
       </div>
     </div>
   );
