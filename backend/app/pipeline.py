@@ -257,6 +257,9 @@ def run_scan(
 
     if verified_findings:
         mode = "full"
+    elif llm_error_msg is not None and not rule_hits and scan_res["scanned"] > 0:
+        mode = "full"
+        llm_error_msg = "AI review failed and no rule matches were found."
     elif llm_error_msg is not None:
         mode = "rules_only"
     else:
