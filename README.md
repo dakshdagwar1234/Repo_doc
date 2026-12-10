@@ -3,8 +3,8 @@
 Web app where you paste a public GitHub repository URL and get an AI-verified security report.
 
 ## Links
-- Live demo: <LIVE_URL>
-- Demo video: <DEMO_VIDEO_URL>
+- Live demo: https://repo-doc-one.vercel.app/
+- Demo video: https://drive.google.com/file/d/1Uy-MBYfN9GpgIwVIYukXjS8wrGt4_NjQ/view?usp=drive_link
 - Repository: https://github.com/dakshdagwar1234/Repo_doc
 - Held-out eval repo: https://github.com/dakshdagwar1234/repo-doctor-eval-demo
 
