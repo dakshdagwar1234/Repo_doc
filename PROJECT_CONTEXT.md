@@ -15,6 +15,9 @@ repo_doc/
 ├── .gitignore
 ├── PROJECT_CONTEXT.md
 ├── README.md
+├── docs/
+│   └── screenshots/
+│       └── .gitkeep
 └── backend/
     ├── requirements.txt
     ├── app/
@@ -89,7 +92,7 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 7 (eval harness) complete: created held-out `eval/vulnerable-demo` repo (9 planted bugs, 3 safe decoys, realistic benign files, no scanner edits), verified `eval/ground_truth.json`, built `eval/score.py` and offline tests in `backend/tests/test_eval_score.py`, and added `eval/README.md`. Awaiting user push of `eval/vulnerable-demo` to `https://github.com/dakshdagwar1234/repo-doctor-eval-demo` before running the 3 live evaluation scans.
+- Step 8 (README) complete: wrote concise 112-line root `README.md` with architecture diagram, eval results from the 3 live `repo-doctor-eval-demo` runs (`8/9` found = `88.9%` recall, `8/8` verified = `100.0%` precision, `0` false alarms, `0` decoy hits, `9` LLM calls, `8.52s`-`12.11s`), `BUG-09` miss analysis (`send_file` vs camelCase `path-from-request`), honest caveats & limitations, PowerShell local setup, and deployment notes; created `docs/screenshots/.gitkeep`. Zero code, test, or config changes.
 - Backend: **127 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is unset) in `5.21s`.
 - Frontend: **4 passed** Vitest tests (`App.test.jsx`) in `14.25s`, and `npm run build` succeeded (`dist/` built in `1.78s`).
 
@@ -139,6 +142,26 @@ repo_doc/
 - Version cached scan reports with `SCANNER_VERSION = "3"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
 - Share `path_priority` from `rules.py` between `agent.py` (seed ordering) and `pipeline.py` (merge representative ordering) so config files (`0`) and source files (`1`) outrank `.html`/`.md`/`docs/`/`views/`/`tutorial/` paths (`3`).
 - Seed the first 80 lines of the top 3 ranked files directly when there are zero rule hits, forbid built-in tool calls, cap `gpt-oss` tool loops at 4 steps, and skip Gemini fallback unless `GEMINI_VERIFIED=1`.
+
+## Step 8 (README) (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `README.md` (112 lines): replaced the 3-line placeholder with full concise project documentation covering problem statement, links, screenshot placeholders, 8-step workflow + Mermaid diagram, why the agent loop was hand-written, tech stack, live eval results & caveats, limitations, PowerShell local commands, deployment summary, and build process.
+- Created `docs/screenshots/.gitkeep`: placeholder directory for `report.png` and `home.png`.
+
+### 2. Fact Sources
+- Architecture, limits, API endpoints, and build history: `PROJECT_CONTEXT.md` and `backend/app/main.py`.
+- Environment variable names: `.env.example` and `frontend/.env.example`.
+- Eval ground truth and scorecard metrics: `eval/README.md`, `eval/results/20261210T110541Z.json`, `eval/results/20261210T110634Z.json`, `eval/results/20261210T110705Z.json`, and `backend/app/rules.py` (`path-from-request` camelCase `sendFile` vs Python `send_file`).
+
+### 3. Placeholders Left
+- `<LIVE_URL>` and `<DEMO_VIDEO_URL>` in `README.md` Links.
+- `docs/screenshots/report.png` and `docs/screenshots/home.png` (directory placeholder `.gitkeep` created; user to add actual screenshots).
+
+### 4. Verification Results
+- `README.md` line count: `112` lines.
+- Credential/key regex scan: `[]` (none found).
+- Local paths verified (`eval/vulnerable-demo`, `eval/results/`, `backend/app/rules.py`, `.env.example`, `frontend/.env.example`, `frontend/vercel.json`, `PROJECT_CONTEXT.md`).
 
 ## Step 7 (eval) (2026-12-10)
 
