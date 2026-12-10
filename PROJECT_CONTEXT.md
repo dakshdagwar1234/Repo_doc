@@ -33,6 +33,7 @@ repo_doc/
     │   ├── run_scan.py
     │   └── seed_examples.py
     └── tests/
+        ├── test_accuracy.py
         ├── test_agent.py
         ├── test_db.py
         ├── test_github.py
@@ -68,9 +69,10 @@ repo_doc/
 ```
 
 ## Current Status
-- Step 6 complete: bumped `MAX_VERIFY_FINDINGS` to `12` in `backend/app/verifier.py`, scaffolded the React + Vite frontend in `frontend/` (`Home`, `Scan`, `Report`, `History`, `Layout`, `api.js`, `session.js`, `styles.css`), added Vitest + React Testing Library unit tests, and verified `npm run build`.
-- Backend: 93 offline pytest tests pass (`1` Postgres roundtrip test skipped because `DATABASE_URL_TEST` is not set).
-- Frontend: `3 passed` Vitest tests (`App.test.jsx`) and `npm run build` succeeded (`dist/` built in `872ms`). Browser visual check could not run because Chrome DevTools (`DevToolsActivePort`) was unavailable.
+- Step 5c complete: improved scan accuracy on Flask apps (two-tier `hardcoded-secret` + subscript/attribute/spaced forms + UI label exclusion, `mask_literals` for secret report evidence, `jwt-signature-not-verified` separated from `tls-verification-disabled`, assignment-level `sql-string-formatting` and `render-template-string` rules, low-severity hints excluded from agent seed, shared `is_test_path` dropping non-secret test-file findings, `category` + `focus` filtering, verifier `corrected_title`/`corrected_severity`, and `SCANNER_VERSION = "2"` cache invalidation).
+- Backend: **105 passed, 1 skipped** (`test_postgres_roundtrip_if_test_db_configured` skipped since `DATABASE_URL_TEST` is not set) in `4.01s`; timing proof on 900-char lines passed (`0.0215s`, `0.0238s`).
+- Live proof on `we45/Vulnerable-Flask-App` (`standard`): `all` found `7` verified issues (`11.14s`), `secrets` found `1` verified issue (`5.19s`), with zero raw secret values in reports.
+- Frontend: `4 passed` Vitest tests (`App.test.jsx`) and `npm run build` succeeded (`dist/` built in `1.71s`). Browser visual check could not run because Chrome DevTools (`DevToolsActivePort`) was unavailable.
 
 ## API Endpoints
 - `GET /health` — liveness check (`{"status": "ok"}`)
@@ -113,6 +115,42 @@ repo_doc/
 - Share one module-level `httpx.Client` in `llm.py` (`_shared_client`) instead of opening a new client per scan so TLS connections are reused without leaking sockets.
 - Verify up to `12` findings in `verifier.py` (`MAX_VERIFY_FINDINGS = 12`).
 - Use plain React 18 + `react-router-dom` + one `styles.css` (no TypeScript, no UI/state library) with `api.js` as the single `fetch` wrapper and `session.js` storing a `crypto.randomUUID()` session id in `localStorage` with an in-memory fallback.
+- Share `is_test_path` from `rules.py` between `ranker.py` and `verifier.py` so non-secret findings in test files are rejected while secret findings remain allowed.
+- Version cached scan reports with `SCANNER_VERSION = "2"` (`report->>'scanner_version'`) so stale reports from older rule/prompt versions are ignored automatically.
+
+## Step 5c (2026-12-10)
+
+### 1. Files Created or Modified
+- Modified `backend/app/rules.py` & `backend/app/ranker.py`: added two-tier `hardcoded-secret` regexes (`6+` chars with spaces/symbols for strong keys, `8+` chars without spaces for `password`/`passwd`/`token`), `['KEY']`/`obj.attr` support, UI label suffix filter, `mask_literals`, `jwt-signature-not-verified`, SQL assignment formatting, `render-template-string`, and shared `is_test_path`.
+- Modified `backend/app/agent.py`: excluded `low`-severity hints from `_build_seed_message`, added `"category"` (`"secret"` / `"vulnerability"`) to `SYSTEM_PROMPT`, and documented focus rules.
+- Modified `backend/app/verifier.py`: imported `is_test_path` to drop non-secret test-file findings (`"test file"`), added `classify_finding_category`, and applied valid `corrected_title` (<=80 chars) and `corrected_severity` from `verify_with_llm`.
+- Modified `backend/app/pipeline.py`, `backend/app/db.py`, `backend/app/main.py`: added `SCANNER_VERSION = "2"` + `db.find_cached` version check, post-check `focus` filtering (`"out of focus"`), and `mask_literals` masking on secret evidence in reports.
+- Created `backend/tests/test_accuracy.py`; updated `backend/tests/test_hardening.py` and `backend/tests/test_scans_api.py`.
+
+### 2. Code Changes
+- `rules.py`: replaced `QUOTED_SECRET_RE`/`UNQUOTED_SECRET_RE` with `STRONG_QUOTED_SECRET_RES`, `WEAK_QUOTED_SECRET_RES`, and `UNQUOTED_SECRET_RES`; added `_is_ui_label_key`, `_is_ignored_secret_match` (also skipping already-masked `****` strings), `mask_literals`, `is_test_path`, `jwt-signature-not-verified`, `render-template-string`, expanded `sql-string-formatting`, and JWT guard on `tls-verification-disabled`.
+- `ranker.py`: imported `TEST_DIRS` and `is_test_path as _is_test_path` from `app.rules`.
+- `agent.py`: skipped `severity == "low"` hits in `_build_seed_message`; added `category` and focus rules to `SYSTEM_PROMPT`.
+- `verifier.py`: added `classify_finding_category`, rejected `is_test_path(path) and category != "secret"`, updated `VERIFIER_SYSTEM_PROMPT`, and applied `corrected_title` / `corrected_severity` in `verify_with_llm`.
+- `pipeline.py`, `db.py`, `main.py`: added `SCANNER_VERSION = "2"`, focus filter after `check_finding`, `mask_literals` for secret report evidence, and `COALESCE(report->>'scanner_version', '') = %s` in `find_cached`.
+
+### 3. Design Decisions
+- Kept `rules.py` free of local app imports and hosted `is_test_path` there instead of creating a new utility module: avoids circular imports between `ranker.py` and `verifier.py` with zero new files.
+- Mutated `finding["title"]`/`finding["severity"]` in `verify_with_llm` while keeping the `(verdict, why)` return tuple instead of changing the signature to a 3-tuple: preserves backwards compatibility with callers and tests.
+- Passed `SCANNER_VERSION` as a parameterized SQL argument to `db.find_cached` instead of dropping/truncating DB rows on deploy: automatically invalidates old caches while preserving existing report history URLs.
+
+### 4. Assumptions
+- Agent reports may omit `"category"`, so `classify_finding_category` infers `"secret"` from `SECRET_RULE_IDS` or secret-related keywords in `title`/`rule_id`.
+
+### 5. Known Limits or Shortcuts
+- `sql-string-formatting` matches SQL strings starting with `SELECT`/`INSERT`/`UPDATE`/`DELETE`; queries built across multiple statements or lowercase concatenation without an SQL verb prefix rely on the LLM agent.
+
+### 6. Commands Run and Results
+- Pre-fix `pytest tests/test_accuracy.py -v` -> `11 failed` in `1.25s`.
+- Post-fix `pytest -v` -> `105 passed, 1 skipped` in `4.01s`.
+- Post-fix timing check -> `a*900*55: 0.0215s`, `x_*450*55: 0.0238s`.
+- Live `scripts/run_scan.py https://github.com/we45/Vulnerable-Flask-App all standard` -> `mode: full`, `verified: 7`, `dropped_findings: [{'file': 'tests/e2e_zap.py', 'line': 18, 'reason': 'test file'}]`, `llm_calls: 8`, `agent_tool_calls: 0`, `11.14s`.
+- Live `scripts/run_scan.py https://github.com/we45/Vulnerable-Flask-App secrets standard` -> `mode: full`, `verified: 1`, `rejected_by_verifier: 1`, `llm_calls: 3`, `agent_tool_calls: 0`, `5.19s`.
 
 ## Step 6b (2026-12-10)
 
